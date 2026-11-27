@@ -1,0 +1,92 @@
+#ifndef CONFIG_H
+#define CONFIG_H
+
+#include <Arduino.h>
+#include <stdint.h>
+
+// Wi-Fi station authentication modes (DeviceConfig::wifiAuthMode).
+enum WifiAuthMode : uint8_t
+{
+    WIFI_AUTH_MODE_PSK = 0,  // WPA/WPA2/WPA3-Personal: SSID + shared password
+    WIFI_AUTH_MODE_PEAP = 1, // WPA2-Enterprise, EAP-PEAP (MSCHAPv2 inner method)
+    WIFI_AUTH_MODE_TTLS = 2  // WPA2-Enterprise, EAP-TTLS (MSCHAPv2 inner method)
+};
+
+// Configuration structure
+struct DeviceConfig
+{
+    bool onboardingCompleted;
+
+    // WiFi Configuration
+    char wifiSSID[32];
+    char wifiPassword[64];
+    IPAddress staticIP;
+
+    // ThingsBoard Configuration
+    char thingsBoardToken[32];
+    char thingsBoardServer[64];
+    uint16_t thingsBoardPort;
+    uint32_t maxMessageSize;
+
+    // LoRaWAN Configuration (OTAA)
+    bool loraEnabled;    // enable LoRa fallback
+    char loraDevEUI[17]; // 16 hex chars, MSB order, no separators
+    char loraAppEUI[17]; // 16 hex chars, MSB order, no separators
+    char loraAppKey[33]; // 32 hex chars, MSB order, no separators
+    uint8_t loraAppPort; // FPort for uplinks (default 2)
+
+    bool connectionPriority; // true = ETH, WIFI, LORA, false = ETH, LORA, WIFI
+    bool bmeCalibrationMode; // true = calibration mode enabled, false = normal reading mode
+    bool externalSensorsEnabled; // Probe external ports E0 and E1 sequentially.
+
+    // Firmware Configuration
+    char firmwareTitle[32];
+    char firmwareVersion[16];
+    uint8_t firmwareFailureRetries;
+    uint16_t firmwarePacketSize;
+
+    // Timing Configuration
+    uint32_t baseIntervalSeconds; // Base sample/log interval (seconds); radio cadence is a multiple of this
+    uint16_t dataSendEvery;       // Send data every N base intervals (applies to TB over ETH/WiFi and LoRa)
+
+    // WPA2-Enterprise (schema 5). For WIFI_AUTH_MODE_PEAP/TTLS, wifiPassword
+    // holds the account password. An empty identity falls back to the username.
+    uint8_t wifiAuthMode;      // WifiAuthMode
+    char wifiEapIdentity[65];  // Outer (anonymous) identity, max 64 chars
+    char wifiEapUsername[65];  // Inner identity (account username), max 64 chars
+};
+
+// Optional CA certificate (PEM) used to validate the RADIUS server in
+// WPA2-Enterprise mode. Stored as a separate SPIFFS file.
+extern const char *SPIFFS_WIFI_CA_FILE;
+static constexpr size_t WIFI_CA_MAX_BYTES = 4096;
+
+bool isWifiEnterprise();
+const char *wifiAuthModeToString(uint8_t mode);
+uint8_t wifiAuthModeFromString(const char *value);
+String loadWifiCaCert();
+bool saveWifiCaCert(const String &pem);
+bool removeWifiCaCert();
+
+// Global configuration instance
+extern DeviceConfig deviceConfig;
+
+// Default configuration values
+extern const DeviceConfig DEFAULT_CONFIG;
+
+// Configuration path, Preferences namespace, and SPIFFS load state
+extern const char *SPIFFS_CONFIG_FILE;
+extern const char *CONFIG_NAMESPACE;
+extern bool configLoadedFromSPIFFS;
+
+// Configuration management functions
+bool initSPIFFS();
+bool loadConfigFromSPIFFS();
+bool saveConfigToSPIFFS();
+bool loadConfig();
+bool saveConfig();
+void resetConfig();
+void printConfig();
+bool isConfigValid();
+
+#endif // CONFIG_H

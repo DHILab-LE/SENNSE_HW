@@ -1,0 +1,1164 @@
+#include "sensors.h"
+#include "phase_timing.h"
+
+#include <Arduino.h>
+#include <math.h>
+#include <new>
+#include <string.h>
+#include "bsec2.h"
+#include <Preferences.h>
+#include <Wire.h>
+#include "config.h"
+#include "pins.h"
+#include "board_support.h"
+#include "board_power.h"
+#include "external_sensor_ports.h"
+#include "led_controller.h"
+#include "i2c_bus.h"
+#include "bq25186_registers.h"
+#include "opt3004_driver.h"
+#include "max17048_driver.h"
+#include "bq25186_driver.h"
+#include "logging.h"
+#include "preferences_utils.h"
+#include "esp_sleep.h"
+
+static Bsec2 bme;  // Primary BME688 on 0x76 (BSEC2 instance #1)
+static Bsec2 *bme0 = nullptr;
+static Bsec2 *bme2 = nullptr; // E1 uses the legacy BSEC2 state namespace.
+struct BsecInstanceMemory
+{
+    uint8_t bytes[BSEC_INSTANCE_SIZE];
+};
+static BsecInstanceMemory *bsecMemory0 = nullptr;
+static BsecInstanceMemory *bsecMemory2 = nullptr;
+static uint8_t bsecMemory1[BSEC_INSTANCE_SIZE] = {};
+static bool bme1Initialized = false;
+static bool bme0Initialized = false;
+static bool bme2Initialized = false;
+static bool bsecStateDirty1 = false;
+static bool bsecStateDirty0 = false;
+static bool bsecStateDirty2 = false;
+
+// Bosch BSEC2 package configuration: BME688, 3.3 V, LP (3 s), 4-day calibration.
+static const uint8_t bsecConfigBme688Lp33v4d[] = {
+#include "config/bme688/bme688_sel_33v_3s_4d/bsec_selectivity.txt"
+};
+static_assert(sizeof(bsecConfigBme688Lp33v4d) == BSEC_MAX_PROPERTY_BLOB_SIZE,
+              "Unexpected size for Bosch BME688 33V/3s/4d BSEC2 configuration");
+
+static constexpr uint32_t BSEC_NVS_STATE_MAGIC = UINT32_C(0x534E4D32); // "SNM2"
+static constexpr uint16_t BSEC_NVS_STATE_SCHEMA = 1U;
+static constexpr char BSEC_NVS_INTERNAL_NAMESPACE[] = "bsec2m2_i";
+static constexpr char BSEC_NVS_E0_NAMESPACE[] = "bsec2m2_e0";
+static constexpr char BSEC_NVS_E1_NAMESPACE[] = "bsec2m2_e";
+static constexpr uint8_t OPT3004_E0_ADDRESS = 0x44U;
+static constexpr uint8_t OPT3004_E1_ADDRESS = 0x45U;
+static constexpr char BSEC_NVS_STATE_KEY[] = "record";
+
+struct BsecNvsStateRecord
+{
+    uint32_t magic;
+    uint16_t schema;
+    uint8_t address;
+    uint8_t algorithmMajor;
+    uint8_t algorithmMinor;
+    uint8_t algorithmMajorBugfix;
+    uint8_t algorithmMinorBugfix;
+    uint16_t stateSize;
+    uint16_t reserved;
+    uint32_t configurationCrc;
+    uint32_t stateCrc;
+    uint8_t state[BSEC_MAX_STATE_BLOB_SIZE];
+};
+
+static uint32_t bsecCrc32(const uint8_t *bytes, size_t size)
+{
+    uint32_t crc = UINT32_C(0xFFFFFFFF);
+    for (size_t i = 0; i < size; ++i)
+    {
+        crc ^= bytes[i];
+        for (uint8_t bit = 0; bit < 8U; ++bit)
+            crc = (crc >> 1U) ^ ((crc & 1U) ? UINT32_C(0xEDB88320) : 0U);
+    }
+    return ~crc;
+}
+
+static bool bsecStateHasData(const uint8_t *state)
+{
+    for (size_t i = 0; i < BSEC_MAX_STATE_BLOB_SIZE; ++i)
+        if (state[i] != 0U)
+            return true;
+    return false;
+}
+
+static bool bsecStateRecordMatches(const BsecNvsStateRecord &record,
+                                   const Bsec2 &sensor, uint8_t address,
+                                   const char **reason)
+{
+    if (record.magic != BSEC_NVS_STATE_MAGIC) *reason = "MAGIC_MISMATCH";
+    else if (record.schema != BSEC_NVS_STATE_SCHEMA) *reason = "SCHEMA_MISMATCH";
+    else if (record.address != address) *reason = "SENSOR_ADDRESS_MISMATCH";
+    else if (record.algorithmMajor != sensor.version.major ||
+             record.algorithmMinor != sensor.version.minor ||
+             record.algorithmMajorBugfix != sensor.version.major_bugfix ||
+             record.algorithmMinorBugfix != sensor.version.minor_bugfix) *reason = "BSEC_VERSION_MISMATCH";
+    else if (record.stateSize != BSEC_MAX_STATE_BLOB_SIZE) *reason = "STATE_SIZE_MISMATCH";
+    else if (record.configurationCrc != bsecCrc32(bsecConfigBme688Lp33v4d,
+                                                   sizeof(bsecConfigBme688Lp33v4d))) *reason = "CONFIG_MISMATCH";
+    else if (!bsecStateHasData(record.state)) *reason = "EMPTY_STATE";
+    else if (record.stateCrc != bsecCrc32(record.state, BSEC_MAX_STATE_BLOB_SIZE)) *reason = "STATE_CRC_MISMATCH";
+    else
+    {
+        *reason = "OK";
+        return true;
+    }
+    return false;
+}
+
+// The BSEC state changes at every acquisition. A copy is kept in RTC memory,
+// which survives deep sleep, and is restored at every timer or button wake-up;
+// NVS is written only every BSEC_NVS_SAVE_PERIOD_S (and the first time), as
+// in the Bosch BSEC2 examples, to limit flash wear. After a power loss or a
+// restart the state is restored from NVS and may be up to that period old.
+static constexpr uint32_t BSEC_NVS_SAVE_PERIOD_S = 6U * 3600U;
+
+struct BsecRtcSlot
+{
+    BsecNvsStateRecord record;     // last exported state (validated like an NVS record)
+    uint32_t secondsSinceNvsSave;  // acquisition time accumulated since the last NVS write
+    bool nvsUpToDateOnce;          // NVS holds a record written or restored since power-up
+};
+
+// One slot per BSEC instance: INTERNAL, E0, E1.
+RTC_DATA_ATTR static BsecRtcSlot bsecRtcSlots[3];
+
+static BsecRtcSlot *bsecRtcSlotFor(const char *nameSpace)
+{
+    if (strcmp(nameSpace, BSEC_NVS_INTERNAL_NAMESPACE) == 0)
+        return &bsecRtcSlots[0];
+    if (strcmp(nameSpace, BSEC_NVS_E0_NAMESPACE) == 0)
+        return &bsecRtcSlots[1];
+    if (strcmp(nameSpace, BSEC_NVS_E1_NAMESPACE) == 0)
+        return &bsecRtcSlots[2];
+    return nullptr;
+}
+
+// RTC memory holds this power-up's data only after a deep-sleep wake-up.
+// After a restart (factory reset, OTA, portal) the NVS copy is used instead.
+static bool bsecRtcCacheUsable()
+{
+    const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    return cause == ESP_SLEEP_WAKEUP_TIMER || cause == ESP_SLEEP_WAKEUP_EXT0;
+}
+
+static Opt3004Driver ambientLight;
+static Opt3004Driver externalAmbientLight;
+static bool ambientLightInitialized = false;
+static bool externalAmbientLightInitialized = false;
+static Max17048Driver fuelGauge;
+static Bq25186Driver charger;
+bool sensorsInitializationOk = true;
+
+
+static uint8_t bsecState[BSEC_MAX_STATE_BLOB_SIZE] = {0};  // State for primary BME
+static uint8_t bsecState0[BSEC_MAX_STATE_BLOB_SIZE] = {0};
+static uint8_t bsecState2[BSEC_MAX_STATE_BLOB_SIZE] = {0}; // State for secondary BME
+
+struct BmeOutputSample
+{
+    float temperature = NAN;
+    float humidity = NAN;
+    float pressureHpa = NAN;
+    float co2Equivalent = NAN;
+    float stabilization = NAN;
+    uint8_t temperatureAccuracy = 0;
+    uint8_t humidityAccuracy = 0;
+    uint8_t pressureAccuracy = 0;
+    uint8_t co2Accuracy = 0;
+    uint8_t stabilizationAccuracy = 0;
+    int64_t timestampNs = 0;
+    bool hasTemperature = false;
+    bool hasHumidity = false;
+    bool hasPressure = false;
+    bool hasCo2Equivalent = false;
+    bool hasStabilization = false;
+    bool seenTemperature = false;
+    bool seenHumidity = false;
+    bool seenPressure = false;
+    bool seenCo2Equivalent = false;
+    bool seenStabilization = false;
+};
+
+static BmeOutputSample bmeOutput1;
+static BmeOutputSample bmeOutput0;
+static BmeOutputSample bmeOutput2;
+static int64_t outputWindowStartNs = 0;
+static bool outputCollectionActive = false;
+
+static void recordBsecOutputs(BmeOutputSample &sample, const bsecOutputs &outputs, const char *label)
+{
+    if (!outputs.nOutputs)
+        return;
+
+    for (uint8_t i = 0; i < outputs.nOutputs; ++i)
+    {
+        const bsecData &output = outputs.output[i];
+        const bool fresh = !outputCollectionActive || output.time_stamp >= outputWindowStartNs;
+#ifdef SENNSE_DEBUG_LOGS
+        Serial.printf("[%s] output id=%u value=%.3f accuracy=%u timestamp=%lld ns fresh=%s\n",
+                      label, output.sensor_id, output.signal, output.accuracy,
+                      static_cast<long long>(output.time_stamp), fresh ? "yes" : "no");
+#else
+        (void)label;
+#endif
+
+        switch (output.sensor_id)
+        {
+        case BSEC_OUTPUT_SENSOR_HEAT_COMPENSATED_TEMPERATURE: sample.seenTemperature = true; break;
+        case BSEC_OUTPUT_SENSOR_HEAT_COMPENSATED_HUMIDITY: sample.seenHumidity = true; break;
+        case BSEC_OUTPUT_RAW_PRESSURE: sample.seenPressure = true; break;
+        case BSEC_OUTPUT_CO2_EQUIVALENT: sample.seenCo2Equivalent = true; break;
+        case BSEC_OUTPUT_STABILIZATION_STATUS: sample.seenStabilization = true; break;
+        default: break;
+        }
+        if (!fresh)
+            continue;
+
+        if ((output.sensor_id == BSEC_OUTPUT_SENSOR_HEAT_COMPENSATED_TEMPERATURE ||
+             output.sensor_id == BSEC_OUTPUT_SENSOR_HEAT_COMPENSATED_HUMIDITY ||
+             output.sensor_id == BSEC_OUTPUT_RAW_PRESSURE ||
+             output.sensor_id == BSEC_OUTPUT_CO2_EQUIVALENT) &&
+            output.time_stamp > sample.timestampNs)
+            sample.timestampNs = output.time_stamp;
+        switch (output.sensor_id)
+        {
+        case BSEC_OUTPUT_SENSOR_HEAT_COMPENSATED_TEMPERATURE:
+            sample.temperature = output.signal;
+            sample.temperatureAccuracy = output.accuracy;
+            sample.hasTemperature = true;
+            break;
+        case BSEC_OUTPUT_SENSOR_HEAT_COMPENSATED_HUMIDITY:
+            sample.humidity = output.signal;
+            sample.humidityAccuracy = output.accuracy;
+            sample.hasHumidity = true;
+            break;
+        case BSEC_OUTPUT_RAW_PRESSURE:
+            sample.pressureHpa = output.signal; // Runtime BSEC2 output is already in hPa.
+            sample.pressureAccuracy = output.accuracy;
+            sample.hasPressure = true;
+            break;
+        case BSEC_OUTPUT_CO2_EQUIVALENT:
+            sample.co2Equivalent = output.signal;
+            sample.co2Accuracy = output.accuracy;
+            sample.hasCo2Equivalent = true;
+            break;
+        case BSEC_OUTPUT_STABILIZATION_STATUS:
+            sample.stabilization = output.signal;
+            sample.stabilizationAccuracy = output.accuracy;
+            sample.hasStabilization = true;
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+static void bsecCallback1(const bme68xData, const bsecOutputs outputs, const Bsec2)
+{
+    recordBsecOutputs(bmeOutput1, outputs, "BSEC-INTERNAL");
+}
+
+static void bsecCallback0(const bme68xData, const bsecOutputs outputs, const Bsec2)
+{
+    recordBsecOutputs(bmeOutput0, outputs, "BSEC-E0");
+}
+
+static void bsecCallback2(const bme68xData, const bsecOutputs outputs, const Bsec2)
+{
+    recordBsecOutputs(bmeOutput2, outputs, "BSEC-E1");
+}
+
+static int64_t bsecTimeNs(Bsec2 &sensor)
+{
+    return sensor.getTimeMs() * INT64_C(1000000);
+}
+
+#ifdef SENNSE_DEBUG_LOGS
+static float dewPointC(float temperature, float humidity)
+{
+    if (!isfinite(temperature) || !isfinite(humidity) || humidity <= 0.0f)
+        return NAN;
+
+    constexpr double a = 17.62;
+    constexpr double b = 243.12;
+    const double alpha = log(humidity / 100.0) + (a * temperature) / (b + temperature);
+    return static_cast<float>((b * alpha) / (a - alpha));
+}
+
+static void printBsecSample(const char *sensorLabel, const BmeOutputSample &sample)
+{
+    const float dewPoint = dewPointC(sample.temperature, sample.humidity);
+    char stabilizationAccuracy[4];
+    if (sample.hasStabilization)
+        snprintf(stabilizationAccuracy, sizeof(stabilizationAccuracy), "%u",
+                 static_cast<unsigned>(sample.stabilizationAccuracy));
+    else
+        strcpy(stabilizationAccuracy, "N/A");
+    Serial.printf("[BME %s] Temperature: %.2f C | Humidity: %.2f %% | Pressure: %.2f hPa | Dew point: %.2f C | CO2 equivalent: %.1f ppm | Timestamp: %lld ms | BSEC accuracy (T/RH/P/CO2/stab): %u/%u/%u/%u/%s\n",
+                  sensorLabel, sample.temperature, sample.humidity, sample.pressureHpa, dewPoint,
+                  sample.co2Equivalent,
+                  static_cast<long long>(sample.timestampNs / INT64_C(1000000)),
+                  sample.temperatureAccuracy, sample.humidityAccuracy, sample.pressureAccuracy,
+                  sample.co2Accuracy, stabilizationAccuracy);
+}
+
+static void logBsecSampleRejection(const char *label, const BmeOutputSample &sample,
+                                   int64_t nowNs, uint32_t currentMillis)
+{
+    const int64_t ageMs = sample.timestampNs > 0
+                              ? (nowNs - sample.timestampNs) / INT64_C(1000000)
+                              : INT64_MIN;
+    const bool tempFinite = isfinite(sample.temperature);
+    const bool humidityFinite = isfinite(sample.humidity);
+    const bool pressureFinite = isfinite(sample.pressureHpa);
+    const bool co2Finite = isfinite(sample.co2Equivalent);
+    const bool stabilizationFinite = isfinite(sample.stabilization);
+    const bool tempPlausible = tempFinite && sample.temperature >= -40.0f && sample.temperature <= 85.0f;
+    const bool humidityPlausible = humidityFinite && sample.humidity >= 0.0f && sample.humidity <= 100.0f;
+    const bool pressurePlausible = pressureFinite && sample.pressureHpa >= 300.0f && sample.pressureHpa <= 1100.0f;
+    const bool co2Plausible = co2Finite && sample.co2Equivalent >= 0.0f;
+    const bool stabilizationPlausible = stabilizationFinite && sample.stabilization >= 0.0f && sample.stabilization <= 1.0f;
+    const bool timestampNotFuture = sample.timestampNs <= nowNs;
+    const bool timestampInWindow = sample.timestampNs >= outputWindowStartNs;
+
+    Serial.printf("[%s][REJECT] received T/H/P/CO2/stab=%u/%u/%u/%u/%u accepted=%u/%u/%u/%u/%u values T=%.3f RH=%.3f P=%.3f hPa CO2eq=%.3f ppm stab=%.3f accuracyCO2=%u timestamp=%lld ns (%lld ms) windowStart=%lld ms now=%lld ms millis=%lu age=%lld ms\n",
+                  label, sample.seenTemperature, sample.seenHumidity, sample.seenPressure,
+                  sample.seenCo2Equivalent, sample.seenStabilization,
+                  sample.hasTemperature, sample.hasHumidity, sample.hasPressure,
+                  sample.hasCo2Equivalent, sample.hasStabilization,
+                  sample.temperature, sample.humidity, sample.pressureHpa,
+                  sample.co2Equivalent, sample.stabilization, sample.co2Accuracy,
+                  static_cast<long long>(sample.timestampNs),
+                  static_cast<long long>(sample.timestampNs / INT64_C(1000000)),
+                  static_cast<long long>(outputWindowStartNs / INT64_C(1000000)),
+                  static_cast<long long>(nowNs / INT64_C(1000000)),
+                  static_cast<unsigned long>(currentMillis), static_cast<long long>(ageMs));
+    Serial.printf("[%s][REJECT] finite T/RH/P/CO2/stab=%u/%u/%u/%u/%u plausible T/RH/P/CO2/stab=%u/%u/%u/%u/%u timestampFresh=%u timestampNotFuture=%u CO2accuracy=informational-only stabilization=informational reasons=",
+                  label, tempFinite, humidityFinite, pressureFinite, co2Finite, stabilizationFinite,
+                  tempPlausible, humidityPlausible, pressurePlausible, co2Plausible,
+                  stabilizationPlausible, timestampInWindow, timestampNotFuture);
+    bool hasReason = false;
+    const auto reason = [&hasReason](const char *text)
+    {
+        Serial.printf("%s%s", hasReason ? "," : "", text);
+        hasReason = true;
+    };
+    if (!sample.hasTemperature) reason(sample.seenTemperature ? "T_STALE" : "T_MISSING");
+    if (!sample.hasHumidity) reason(sample.seenHumidity ? "RH_STALE" : "RH_MISSING");
+    if (!sample.hasPressure) reason(sample.seenPressure ? "P_STALE" : "P_MISSING");
+    if (!sample.hasCo2Equivalent) reason(sample.seenCo2Equivalent ? "CO2_STALE" : "CO2_MISSING");
+    if (sample.timestampNs <= 0) reason("TIMESTAMP_UNSET");
+    else
+    {
+        if (!timestampInWindow) reason("TIMESTAMP_BEFORE_WINDOW");
+        if (!timestampNotFuture) reason("TIMESTAMP_AFTER_NOW");
+    }
+    if (!tempPlausible) reason(tempFinite ? "T_OUT_OF_RANGE" : "T_NONFINITE");
+    if (!humidityPlausible) reason(humidityFinite ? "RH_OUT_OF_RANGE" : "RH_NONFINITE");
+    if (!pressurePlausible) reason(pressureFinite ? "P_OUT_OF_RANGE" : "P_NONFINITE");
+    if (!co2Plausible) reason(co2Finite ? "CO2_NEGATIVE" : "CO2_NONFINITE");
+    if (!hasReason) reason("VALIDATION_FAILED_UNCLASSIFIED");
+    Serial.println();
+}
+#endif
+
+static FuelGaugeReading latestFuelGauge;
+static ChargerReading latestCharger;
+
+static float calculateDewPoint(float temperature, float humidity)
+{
+    if (!(humidity > 0.0f))
+        return 0.0f;
+    constexpr double a = 17.62;
+    constexpr double b = 243.12;
+    const double alpha = log(humidity / 100.0) + (a * temperature) / (b + temperature);
+    return static_cast<float>((b * alpha) / (a - alpha));
+}
+
+static bool initializeExternalAmbientLight(const char *slotLabel, uint8_t address)
+{
+    BoardI2C::ExternalOpt3004Access access;
+    if (!access.begin(true, address))
+        return false;
+
+    uint8_t probeResult = BoardI2C::ADDRESS_BLOCKED_RESULT;
+    uint16_t manufacturer = 0U;
+    uint16_t device = 0U;
+    const bool probeOk = access.probe(probeResult);
+    Serial.printf("[SENSORS][%s] OPT3004 probe: %s rc=%u\n", slotLabel,
+                  probeOk ? "ACK" : (probeResult == BoardI2C::ADDRESS_BLOCKED_RESULT ? "BLOCKED" : "NACK"),
+                  static_cast<unsigned>(probeResult));
+    const bool idsRead = probeOk && externalAmbientLight.readExternalIds(access, manufacturer, device);
+    const bool idsMatch = idsRead &&
+                          manufacturer == OPT3004::MANUFACTURER_ID &&
+                          device == OPT3004::DEVICE_ID;
+    access.revoke();
+    if (idsRead)
+    {
+        Serial.printf("[SENSORS][%s] OPT3004 ID manufacturer=0x%04X device=0x%04X | %s\n",
+                      slotLabel, manufacturer, device, idsMatch ? "OK" : "MISMATCH");
+    }
+    else
+    {
+        Serial.printf("[SENSORS][%s] OPT3004 identification: FAILED\n", slotLabel);
+    }
+    return idsMatch;
+}
+
+static void updatePowerReadings()
+{
+    FuelGaugeReading fuelGaugeReading;
+    ChargerReading chargerReading;
+    fuelGaugeReading.valid = false;
+    chargerReading.valid = false;
+    const bool fuelGaugeRead = fuelGauge.read(fuelGaugeReading);
+    if (!fuelGaugeRead)
+        fuelGaugeReading.valid = false;
+
+    const bool clearChargerFlags = BoardSupport::takeChargerInterruptPending();
+    const bool chargerRead = charger.read(chargerReading, clearChargerFlags);
+    if (!chargerRead && clearChargerFlags)
+        BoardSupport::restoreChargerInterruptPending();
+    if (chargerRead && chargerReading.deferredFlags != 0U)
+        Serial.printf("[POWER] Deferred BQ25186 read-to-clear flags: 0x%02X\n",
+                      static_cast<unsigned>(chargerReading.deferredFlags));
+
+    latestFuelGauge = fuelGaugeReading;
+    latestCharger = chargerReading;
+    BoardSupport::showPowerState(latestCharger.valid, latestCharger.fault,
+                                 latestCharger.inputPowerGood, latestCharger.chargeState);
+}
+
+void checkBmeStatus()
+{
+    if (bme.status != BSEC_OK)
+    {
+        SENNSE_DEBUG_PRINT("BSEC error: ");
+        SENNSE_DEBUG_PRINTLN(bme.status);
+    }
+
+    if (bme.sensor.checkStatus() == BME68X_ERROR)
+    {
+        SENNSE_DEBUG_PRINT("BME68X error: ");
+        SENNSE_DEBUG_PRINTLN(bme.sensor.status);
+    }
+}
+
+
+void saveBsecConfig()
+{
+    const auto saveInstance = [](Bsec2 &sensor, uint8_t *exportBuffer, bool stateDirty,
+                                 uint8_t address, const char *nameSpace, const char *label)
+    {
+        const bool apiOk = sensor.getState(exportBuffer);
+        const int8_t apiStatus = sensor.status;
+        if (!apiOk || apiStatus != BSEC_OK)
+        {
+            Serial.printf("[%s][NVS] SAVE failed BSEC=getState FAILED BSEC=%d NVS=NOT_WRITTEN bytes=%u\n",
+                          label, apiStatus, static_cast<unsigned int>(BSEC_MAX_STATE_BLOB_SIZE));
+            return;
+        }
+
+        if (!bsecStateHasData(exportBuffer))
+        {
+            Serial.printf("[%s][NVS] SAVE rejected BSEC=getState OK BSEC=%d NVS=NOT_WRITTEN reason=EMPTY_STATE bytes=%u; previous record preserved\n",
+                          label, apiStatus, static_cast<unsigned int>(BSEC_MAX_STATE_BLOB_SIZE));
+            return;
+        }
+
+        if (!stateDirty)
+        {
+            SENNSE_DEBUG_PRINTF("[%s][NVS] State save skipped; no new valid output, BSEC=%d bytes=%u\n",
+                                label, apiStatus, static_cast<unsigned int>(BSEC_MAX_STATE_BLOB_SIZE));
+            return;
+        }
+
+        BsecNvsStateRecord record{};
+        record.magic = BSEC_NVS_STATE_MAGIC;
+        record.schema = BSEC_NVS_STATE_SCHEMA;
+        record.address = address;
+        record.algorithmMajor = sensor.version.major;
+        record.algorithmMinor = sensor.version.minor;
+        record.algorithmMajorBugfix = sensor.version.major_bugfix;
+        record.algorithmMinorBugfix = sensor.version.minor_bugfix;
+        record.stateSize = BSEC_MAX_STATE_BLOB_SIZE;
+        record.configurationCrc = bsecCrc32(bsecConfigBme688Lp33v4d,
+                                             sizeof(bsecConfigBme688Lp33v4d));
+        memcpy(record.state, exportBuffer, BSEC_MAX_STATE_BLOB_SIZE);
+        record.stateCrc = bsecCrc32(record.state, BSEC_MAX_STATE_BLOB_SIZE);
+
+        BsecRtcSlot *const rtcSlot = bsecRtcSlotFor(nameSpace);
+        if (rtcSlot != nullptr)
+        {
+            rtcSlot->record = record;
+            const uint32_t interval = deviceConfig.baseIntervalSeconds ? deviceConfig.baseIntervalSeconds
+                                                                       : DEFAULT_CONFIG.baseIntervalSeconds;
+            rtcSlot->secondsSinceNvsSave += interval;
+            if (rtcSlot->nvsUpToDateOnce && rtcSlot->secondsSinceNvsSave < BSEC_NVS_SAVE_PERIOD_S)
+            {
+                SENNSE_DEBUG_PRINTF("[%s][RTC] State kept in RTC; NVS write in %lu s\n", label,
+                                    static_cast<unsigned long>(BSEC_NVS_SAVE_PERIOD_S - rtcSlot->secondsSinceNvsSave));
+                return;
+            }
+        }
+
+        Preferences statePrefs;
+        if (!statePrefs.begin(nameSpace, false))
+        {
+            Serial.printf("[%s][NVS] SAVE failed BSEC=getState OK BSEC=%d NVS=OPEN_FAILED namespace=%s bytes=%u; previous record preserved\n",
+                          label, apiStatus, nameSpace,
+                          static_cast<unsigned int>(BSEC_MAX_STATE_BLOB_SIZE));
+            return;
+        }
+        const size_t written = statePrefs.putBytes(BSEC_NVS_STATE_KEY, &record, sizeof(record));
+        statePrefs.end();
+        if (written != sizeof(record))
+        {
+            Serial.printf("[%s][NVS] SAVE failed BSEC=getState OK BSEC=%d NVS=WRITE_FAILED bytes=%u/%u; previous record preserved when NVS write is atomic\n",
+                          label, apiStatus, static_cast<unsigned int>(written),
+                          static_cast<unsigned int>(sizeof(record)));
+            return;
+        }
+        if (rtcSlot != nullptr)
+        {
+            rtcSlot->secondsSinceNvsSave = 0U;
+            rtcSlot->nvsUpToDateOnce = true;
+        }
+        Serial.printf("[%s][NVS] State saved to NVS (next write in about %lu h)\n", label,
+                      static_cast<unsigned long>(BSEC_NVS_SAVE_PERIOD_S / 3600U));
+
+        SENNSE_DEBUG_PRINTF("[%s][NVS] State saved bytes=%u record=%u addr=0x%02X BSEC=%u.%u.%u.%u configCRC=%08lX stateCRC=%08lX\n",
+                            label, static_cast<unsigned int>(BSEC_MAX_STATE_BLOB_SIZE),
+                            static_cast<unsigned int>(sizeof(record)), address,
+                            record.algorithmMajor, record.algorithmMinor,
+                            record.algorithmMajorBugfix, record.algorithmMinorBugfix,
+                            static_cast<unsigned long>(record.configurationCrc),
+                            static_cast<unsigned long>(record.stateCrc));
+    };
+
+    if (bme1Initialized)
+        saveInstance(bme, bsecState, bsecStateDirty1, BME68X_I2C_ADDR_LOW,
+                     BSEC_NVS_INTERNAL_NAMESPACE, "BSEC-INTERNAL");
+
+    if (bme0Initialized && bme0 != nullptr)
+        saveInstance(*bme0, bsecState0, bsecStateDirty0, BME68X_I2C_ADDR_LOW,
+                     BSEC_NVS_E0_NAMESPACE, "BSEC-E0");
+
+    if (bme2Initialized && bme2 != nullptr)
+        saveInstance(*bme2, bsecState2, bsecStateDirty2, BME68X_I2C_ADDR_HIGH,
+                     BSEC_NVS_E1_NAMESPACE, "BSEC-E1");
+}
+
+enum class BsecStateLoadResult : uint8_t
+{
+    NO_STATE,
+    INVALID_RECORD,
+    RESTORED,
+    BSEC_REJECTED
+};
+
+static BsecStateLoadResult loadBsecState(Bsec2 &sensor, uint8_t address,
+                                         const char *nameSpace, const char *label)
+{
+    BsecRtcSlot *const rtcSlot = bsecRtcSlotFor(nameSpace);
+    if (rtcSlot != nullptr && bsecRtcCacheUsable())
+    {
+        const char *rtcReason = nullptr;
+        if (bsecStateRecordMatches(rtcSlot->record, sensor, address, &rtcReason))
+        {
+            if (sensor.setState(rtcSlot->record.state) && sensor.status == BSEC_OK)
+            {
+                SENNSE_DEBUG_PRINTF("[%s][RTC] State restored from RTC memory\n", label);
+                return BsecStateLoadResult::RESTORED;
+            }
+            Serial.printf("[%s][RTC] setState FAILED BSEC=%d; trying the NVS copy\n", label, sensor.status);
+        }
+    }
+    if (rtcSlot != nullptr)
+    {
+        // The NVS copy is the reference from here on.
+        rtcSlot->secondsSinceNvsSave = 0U;
+        rtcSlot->nvsUpToDateOnce = false;
+    }
+
+    Preferences statePrefs;
+    nvs_handle_t nvsHandle;
+    const esp_err_t openStatus = nvs_open(nameSpace, NVS_READONLY, &nvsHandle);
+    if (openStatus == ESP_ERR_NVS_NOT_FOUND)
+    {
+        SENNSE_DEBUG_PRINTF("[%s][NVS] No saved state in namespace %s; using fresh BSEC2 state\n",
+                            label, nameSpace);
+        return BsecStateLoadResult::NO_STATE;
+    }
+    if (openStatus != ESP_OK)
+    {
+        Serial.printf("[%s][NVS] LOAD failed BSEC=NOT_CALLED NVS=OPEN_FAILED namespace=%s error=%s(0x%X); using fresh BSEC2 state\n",
+                      label, nameSpace, esp_err_to_name(openStatus),
+                      static_cast<unsigned int>(openStatus));
+        return BsecStateLoadResult::NO_STATE;
+    }
+    nvs_close(nvsHandle);
+    if (!statePrefs.begin(nameSpace, true))
+    {
+        Serial.printf("[%s][NVS] LOAD failed BSEC=NOT_CALLED NVS=PREFERENCES_OPEN_FAILED namespace=%s; using fresh BSEC2 state\n",
+                      label, nameSpace);
+        return BsecStateLoadResult::NO_STATE;
+    }
+
+    const size_t storedSize = statePrefs.getBytesLength(BSEC_NVS_STATE_KEY);
+    if (storedSize == 0U)
+    {
+        statePrefs.end();
+        SENNSE_DEBUG_PRINTF("[%s][NVS] No saved state key in namespace %s; using fresh BSEC2 state\n",
+                            label, nameSpace);
+        return BsecStateLoadResult::NO_STATE;
+    }
+    if (storedSize != sizeof(BsecNvsStateRecord))
+    {
+        statePrefs.end();
+        Serial.printf("[%s][NVS] LOAD rejected BSEC=NOT_CALLED NVS=INVALID reason=RECORD_SIZE stored=%u expected=%u; using fresh BSEC2 state\n",
+                      label, static_cast<unsigned int>(storedSize),
+                      static_cast<unsigned int>(sizeof(BsecNvsStateRecord)));
+        return BsecStateLoadResult::INVALID_RECORD;
+    }
+
+    BsecNvsStateRecord record{};
+    const size_t readSize = statePrefs.getBytes(BSEC_NVS_STATE_KEY, &record, sizeof(record));
+    statePrefs.end();
+    if (readSize != sizeof(record))
+    {
+        Serial.printf("[%s][NVS] LOAD rejected BSEC=NOT_CALLED NVS=ERROR reason=READ_SIZE bytes=%u expected=%u; using fresh BSEC2 state\n",
+                      label, static_cast<unsigned int>(readSize),
+                      static_cast<unsigned int>(sizeof(record)));
+        return BsecStateLoadResult::INVALID_RECORD;
+    }
+
+    const char *validationReason = nullptr;
+    if (!bsecStateRecordMatches(record, sensor, address, &validationReason))
+    {
+        Serial.printf("[%s][NVS] LOAD rejected BSEC=NOT_CALLED NVS=INVALID reason=%s addr=0x%02X version=%u.%u.%u.%u state=%u/%u configCRC=%08lX stateCRC=%s; using fresh BSEC2 state\n",
+                      label, validationReason, record.address,
+                      record.algorithmMajor, record.algorithmMinor,
+                      record.algorithmMajorBugfix, record.algorithmMinorBugfix,
+                      record.stateSize, BSEC_MAX_STATE_BLOB_SIZE,
+                      static_cast<unsigned long>(record.configurationCrc),
+                      record.stateCrc == bsecCrc32(record.state, BSEC_MAX_STATE_BLOB_SIZE) ? "OK" : "BAD");
+        return BsecStateLoadResult::INVALID_RECORD;
+    }
+
+    const bool apiOk = sensor.setState(record.state);
+    const int8_t apiStatus = sensor.status;
+    if (!apiOk || apiStatus != BSEC_OK)
+    {
+        Serial.printf("[%s][NVS] LOAD failed BSEC=setState FAILED BSEC=%d NVS=VALID bytes=%u reason=STATE_REJECTED; instance reset required\n",
+                      label, apiStatus, static_cast<unsigned int>(record.stateSize));
+        return BsecStateLoadResult::BSEC_REJECTED;
+    }
+
+    if (rtcSlot != nullptr)
+        rtcSlot->nvsUpToDateOnce = true;
+    SENNSE_DEBUG_PRINTF("[%s][NVS] State restored bytes=%u addr=0x%02X configCRC=%08lX\n",
+                        label, static_cast<unsigned int>(record.stateSize), address,
+                        static_cast<unsigned long>(record.configurationCrc));
+    return BsecStateLoadResult::RESTORED;
+}
+
+static bool initializeFreshBsecState(Bsec2 &sensor, uint8_t address, const char *label)
+{
+    const bool beginOk = sensor.begin(address, Wire);
+    const int8_t beginStatus = sensor.status;
+    if (!beginOk)
+    {
+        Serial.printf("[%s][SENSORS] BSEC2 initialization failed status=%d\n", label, beginStatus);
+        return false;
+    }
+    SENNSE_DEBUG_PRINTF("[%s][SENSORS] BSEC2 initialized with fresh state\n", label);
+
+    const bool configOk = sensor.setConfig(bsecConfigBme688Lp33v4d);
+    if (!configOk || sensor.status != BSEC_OK)
+        Serial.printf("[%s][SENSORS] BSEC2 configuration failed status=%d\n", label, sensor.status);
+    else
+        SENNSE_DEBUG_PRINTF("[%s][SENSORS] BSEC2 configuration applied\n", label);
+    return configOk && sensor.status == BSEC_OK;
+}
+
+static bool initializeBsecInstance(Bsec2 &sensor, uint8_t address,
+                                   bsecCallback callback, const char *label,
+                                   const char *stateNamespace,
+                                   bool *sensorAvailable = nullptr)
+{
+    const bool beginOk = sensor.begin(address, Wire);
+    if (sensorAvailable != nullptr)
+        *sensorAvailable = beginOk;
+    const int8_t bmeStatus = sensor.sensor.status;
+    if (!beginOk)
+    {
+        Serial.printf("[SENSORS][%s] BME688 initialization failed addr=0x%02X BME68x=%d BSEC=%d\n",
+                      label, address, bmeStatus, sensor.status);
+        return false;
+    }
+    SENNSE_DEBUG_PRINTF("[SENSORS][%s] BME688 initialized addr=0x%02X BSEC=%d version=%u.%u.%u.%u\n",
+                        label, address, sensor.status, sensor.version.major, sensor.version.minor,
+                        sensor.version.major_bugfix, sensor.version.minor_bugfix);
+
+    const bool configOk = sensor.setConfig(bsecConfigBme688Lp33v4d);
+    if (!configOk || sensor.status != BSEC_OK)
+    {
+        Serial.printf("[SENSORS][%s] BSEC2 configuration failed status=%d\n", label, sensor.status);
+        return false;
+    }
+    SENNSE_DEBUG_PRINTF("[SENSORS][%s] BSEC2 configuration applied\n", label);
+
+    const BsecStateLoadResult stateLoad = loadBsecState(sensor, address, stateNamespace, label);
+    if (stateLoad == BsecStateLoadResult::BSEC_REJECTED &&
+        !initializeFreshBsecState(sensor, address, label))
+    {
+        Serial.printf("[%s][NVS] LOAD fallback failed; this BSEC2 instance is unavailable\n", label);
+        return false;
+    }
+
+    sensor.attachCallback(callback);
+    bsecSensor outputs[] = {
+        BSEC_OUTPUT_SENSOR_HEAT_COMPENSATED_TEMPERATURE,
+        BSEC_OUTPUT_SENSOR_HEAT_COMPENSATED_HUMIDITY,
+        BSEC_OUTPUT_RAW_PRESSURE,
+        BSEC_OUTPUT_CO2_EQUIVALENT,
+        BSEC_OUTPUT_STABILIZATION_STATUS,
+    };
+    const bool subscriptionCallOk = sensor.updateSubscription(
+        outputs, static_cast<uint8_t>(sizeof(outputs) / sizeof(outputs[0])), BSEC_SAMPLE_RATE_LP);
+    const bool subscriptionOk = subscriptionCallOk && sensor.status == BSEC_OK;
+    if (!subscriptionOk)
+        Serial.printf("[SENSORS][%s] BSEC2 low-power subscription failed call=%s status=%d\n",
+                      label, subscriptionCallOk ? "OK" : "FAILED", sensor.status);
+    else
+        SENNSE_DEBUG_PRINTF("[SENSORS][%s] BSEC2 low-power subscription active\n", label);
+    return subscriptionOk;
+}
+
+static bool ensureExternalBsecInstance(bool isE0)
+{
+    Bsec2 *&sensor = isE0 ? bme0 : bme2;
+    BsecInstanceMemory *&memory = isE0 ? bsecMemory0 : bsecMemory2;
+    if (sensor != nullptr && memory != nullptr)
+        return true;
+
+    memory = new (std::nothrow) BsecInstanceMemory{};
+    if (memory == nullptr)
+    {
+        Serial.printf("[BSEC][%s] Instance memory allocation failed\n", isE0 ? "E0" : "E1");
+        return false;
+    }
+    sensor = new (std::nothrow) Bsec2();
+    if (sensor == nullptr)
+    {
+        delete memory;
+        memory = nullptr;
+        Serial.printf("[BSEC][%s] Bsec2 object allocation failed\n", isE0 ? "E0" : "E1");
+        return false;
+    }
+    sensor->allocateMemory(memory->bytes);
+    return true;
+}
+
+static bool isValidBsecSample(const BmeOutputSample &sample, int64_t windowStartNs,
+                              int64_t nowNs)
+{
+    const bool allMeasurementOutputsFresh = sample.hasTemperature && sample.hasHumidity &&
+                                            sample.hasPressure && sample.hasCo2Equivalent &&
+                                            sample.timestampNs >= windowStartNs &&
+                                            sample.timestampNs <= nowNs;
+    const bool measurementsPlausible =
+        isfinite(sample.temperature) && sample.temperature >= -40.0f && sample.temperature <= 85.0f &&
+        isfinite(sample.humidity) && sample.humidity >= 0.0f && sample.humidity <= 100.0f &&
+        isfinite(sample.pressureHpa) && sample.pressureHpa >= 300.0f && sample.pressureHpa <= 1100.0f &&
+        isfinite(sample.co2Equivalent) && sample.co2Equivalent >= 0.0f;
+    return allMeasurementOutputsFresh && measurementsPlausible;
+}
+
+static bool acquireBsecSample(Bsec2 &sensor, BmeOutputSample &sample,
+                              const char *slotLabel)
+{
+    constexpr uint32_t BSEC_LP_PERIOD_MS = 3000U;
+    constexpr uint32_t ACQUISITION_TIMEOUT_MS = (2U * BSEC_LP_PERIOD_MS) + 1000U;
+    sample = {};
+    outputWindowStartNs = bsecTimeNs(sensor);
+    outputCollectionActive = true;
+    const uint32_t start = millis();
+    bool valid = false;
+    bool runErrorLogged = false;
+
+    while (!valid && millis() - start < ACQUISITION_TIMEOUT_MS)
+    {
+        if (!sensor.run() && !runErrorLogged)
+        {
+            Serial.printf("[SENSORS][%s] BSEC run failed status=%d\n", slotLabel, sensor.status);
+            runErrorLogged = true;
+        }
+        valid = isValidBsecSample(sample, outputWindowStartNs, bsecTimeNs(sensor));
+        if (!valid)
+        {
+            const uint32_t elapsed = millis() - start;
+            const uint32_t remaining = elapsed < ACQUISITION_TIMEOUT_MS
+                                           ? ACQUISITION_TIMEOUT_MS - elapsed
+                                           : 0U;
+            if (remaining > 0U)
+                delay(remaining < 25U ? remaining : 25U);
+        }
+    }
+    outputCollectionActive = false;
+
+    if (!valid)
+    {
+        Serial.printf("[SENSORS][%s] No complete valid BSEC output within %lu ms\n",
+                      slotLabel, static_cast<unsigned long>(ACQUISITION_TIMEOUT_MS));
+#ifdef SENNSE_DEBUG_LOGS
+        logBsecSampleRejection(slotLabel, sample, bsecTimeNs(sensor), millis());
+#endif
+    }
+    else
+    {
+#ifdef SENNSE_DEBUG_LOGS
+        printBsecSample(slotLabel, sample);
+#endif
+    }
+    return valid;
+}
+
+static void copyBsecSampleToChannel(const BmeOutputSample &sample,
+                                   SensorChannelData &channel)
+{
+    channel.temperature = sample.temperature;
+    channel.humidity = sample.humidity;
+    channel.pressure = sample.pressureHpa;
+    channel.co2Equivalent = sample.co2Equivalent;
+    channel.dewPoint = calculateDewPoint(channel.temperature, channel.humidity);
+}
+
+static bool readExternalBrightness(const char *slotLabel, uint8_t address, float &brightness)
+{
+    BoardI2C::ExternalOpt3004Access access;
+    if (!access.begin(true, address))
+        return false;
+    uint8_t probeResult = BoardI2C::ADDRESS_BLOCKED_RESULT;
+    const bool ok = access.probe(probeResult) &&
+                    externalAmbientLight.readLuxExternal(access, brightness, 1500U) &&
+                    isfinite(brightness);
+    if (!ok)
+        access.revoke();
+    if (!ok)
+        Serial.printf("[SENSORS][%s] OPT3004 measurement failed or power state unconfirmed\n", slotLabel);
+    return ok;
+}
+
+static bool acquireExternalSlot(bool enabled, ExternalSensorPorts::Port port,
+                                SensorChannelData &channel, bool isE0)
+{
+    channel.configured = enabled;
+    if (!enabled)
+        return true;
+
+    const char *slotLabel = isE0 ? "E0" : "E1";
+    const uint8_t bmeAddress = isE0 ? BME68X_I2C_ADDR_LOW : BME68X_I2C_ADDR_HIGH;
+    const uint8_t optAddress = isE0 ? OPT3004_E0_ADDRESS : OPT3004_E1_ADDRESS;
+    Bsec2 *sensor = nullptr;
+    BmeOutputSample *sample = isE0 ? &bmeOutput0 : &bmeOutput2;
+    bool &initialized = isE0 ? bme0Initialized : bme2Initialized;
+    bool &stateDirty = isE0 ? bsecStateDirty0 : bsecStateDirty2;
+    const bsecCallback callback = isE0 ? bsecCallback0 : bsecCallback2;
+    const char *stateNamespace = isE0 ? BSEC_NVS_E0_NAMESPACE : BSEC_NVS_E1_NAMESPACE;
+
+    if (!ExternalSensorPorts::select(port))
+    {
+        Serial.printf("[SENSORS][%s] Power selection failed; see power-domain error details\n",
+                      slotLabel);
+        const bool cleanupOk = ExternalSensorPorts::off(isE0 ? "E0 cleanup" : "E1 cleanup");
+        if (!cleanupOk)
+            Serial.printf("[SENSORS][%s] Sensor power-down could not be confirmed\n", slotLabel);
+        return cleanupOk;
+    }
+    Serial.printf("[SENSORS][%s] Starting isolated acquisition BME=0x%02X OPT=0x%02X\n",
+                  slotLabel, bmeAddress, optAddress);
+
+    bool bmePresent = false;
+    bool bmeReady = false;
+    if (ensureExternalBsecInstance(isE0))
+    {
+        sensor = isE0 ? bme0 : bme2;
+        initialized = initializeBsecInstance(*sensor, bmeAddress, callback,
+                                             isE0 ? "BSEC-E0" : "BSEC-E1",
+                                             stateNamespace, &bmePresent);
+        bmeReady = initialized;
+        channel.bmeAvailable = bmePresent;
+        if (bmeReady)
+        {
+            channel.bmeValid = acquireBsecSample(*sensor, *sample, slotLabel);
+            if (channel.bmeValid)
+            {
+                stateDirty = true;
+                copyBsecSampleToChannel(*sample, channel);
+            }
+        }
+        else
+        {
+            Serial.printf("[SENSORS][%s] BME688 BSEC initialization unavailable\n", slotLabel);
+        }
+    }
+    else
+    {
+        initialized = false;
+    }
+
+    externalAmbientLightInitialized = initializeExternalAmbientLight(slotLabel, optAddress);
+    channel.lightAvailable = externalAmbientLightInitialized;
+    if (channel.lightAvailable)
+        channel.lightValid = readExternalBrightness(slotLabel, optAddress, channel.brightness);
+
+    if (isE0)
+        Serial.printf("[SENSORS][E0] Probe summary: BME688=%s OPT3004=%s\n",
+                      channel.bmeAvailable ? "OK" : "KO",
+                      channel.lightAvailable ? "OK" : "KO");
+
+    channel.present = bmePresent || channel.lightAvailable;
+    SENNSE_DEBUG_PRINTF("[SENSORS][%s] configured=1 present=%u bmeAvailable=%u bmeValid=%u lightAvailable=%u lightValid=%u\n",
+                        slotLabel, channel.present ? 1U : 0U, channel.bmeAvailable ? 1U : 0U,
+                        channel.bmeValid ? 1U : 0U, channel.lightAvailable ? 1U : 0U,
+                        channel.lightValid ? 1U : 0U);
+    const bool cleanupOk = ExternalSensorPorts::off(isE0 ? "E0 cleanup" : "E1 cleanup");
+    if (!cleanupOk)
+        Serial.printf("[SENSORS][%s] Sensor power-down could not be confirmed\n", slotLabel);
+    return cleanupOk;
+}
+
+void sensorSetup()
+{
+    sensorsInitializationOk = true;
+    ambientLightInitialized = false;
+    externalAmbientLightInitialized = false;
+    bme1Initialized = false;
+    bme0Initialized = false;
+    bme2Initialized = false;
+    bsecStateDirty1 = false;
+    bsecStateDirty0 = false;
+    bsecStateDirty2 = false;
+
+    bme.allocateMemory(bsecMemory1);
+    if (!fuelGauge.begin())
+    {
+        sensorsInitializationOk = false;
+        Serial.println("[POWER] Fuel gauge: FAILED");
+    }
+    // 4.20 V, 300 mA fast charge: about 0.1C for a 2900 mAh 18650 cell
+    // (MOTOMA LCR18650). 100 mA could not keep up with the board's load.
+    // The BQ25186 input limit (500 mA, chip default) is shared with the load.
+    if (!charger.begin(4200U, 300U))
+    {
+        sensorsInitializationOk = false;
+        Serial.println("[POWER] Charger: FAILED");
+    }
+    updatePowerReadings();
+    Serial.printf("[SENSORS] External sensors: %s\n",
+                  deviceConfig.externalSensorsEnabled ? "enabled; probing E0 then E1 sequentially" : "disabled");
+}
+
+Data sensorRead()
+{
+    Data data{};
+    data.internal.configured = true;
+    data.e0.configured = deviceConfig.externalSensorsEnabled;
+    data.e1.configured = deviceConfig.externalSensorsEnabled;
+    bsecStateDirty1 = false;
+    bsecStateDirty0 = false;
+    bsecStateDirty2 = false;
+
+    // INTERNAL is always acquired first. Its rail must be explicitly confirmed
+    // OFF before an external slot can be selected.
+    bool internalOffConfirmed = false;
+    PHASE_BEGIN(SensorInternal);
+    if (!ExternalSensorPorts::select(ExternalSensorPorts::Port::INTERNAL))
+    {
+        Serial.println("[SENSORS][INTERNAL] Power selection failed");
+    }
+    else
+    {
+        bool internalBmePresent = false;
+        bme1Initialized = initializeBsecInstance(bme, BME68X_I2C_ADDR_LOW,
+                                                 bsecCallback1, "BSEC-INTERNAL",
+                                                 BSEC_NVS_INTERNAL_NAMESPACE,
+                                                 &internalBmePresent);
+        data.internal.bmeAvailable = internalBmePresent;
+        if (bme1Initialized)
+        {
+            data.internal.bmeValid = acquireBsecSample(bme, bmeOutput1, "INTERNAL");
+            if (data.internal.bmeValid)
+            {
+                bsecStateDirty1 = true;
+                copyBsecSampleToChannel(bmeOutput1, data.internal);
+            }
+        }
+
+        ambientLightInitialized = ambientLight.begin();
+        data.internal.lightAvailable = ambientLightInitialized;
+        if (ambientLightInitialized)
+        {
+            float internalLux = 0.0f;
+            if (ambientLight.readLux(internalLux) && isfinite(internalLux))
+            {
+                data.internal.brightness = internalLux;
+                data.internal.lightValid = true;
+            }
+            else
+            {
+                Serial.println("[SENSORS][INTERNAL] OPT3004 measurement failed");
+            }
+        }
+        data.internal.present = internalBmePresent || data.internal.lightAvailable;
+        SENNSE_DEBUG_PRINTF("[SENSORS][INTERNAL] configured=1 present=%u bmeAvailable=%u bmeValid=%u lightAvailable=%u lightValid=%u\n",
+                            data.internal.present ? 1U : 0U, data.internal.bmeAvailable ? 1U : 0U,
+                            data.internal.bmeValid ? 1U : 0U, data.internal.lightAvailable ? 1U : 0U,
+                            data.internal.lightValid ? 1U : 0U);
+    }
+
+    Serial.println("[SENSORS][INTERNAL] Acquisition complete; powering INTERNAL OFF");
+    internalOffConfirmed = BoardPower::set(BoardPower::Domain::SENSOR_INTERNAL, false) &&
+                           !BoardPower::isEnabled(BoardPower::Domain::SENSOR_INTERNAL);
+    PHASE_END(SensorInternal);
+    if (!internalOffConfirmed)
+        Serial.println("[SENSORS][INTERNAL] Sensor power-down could not be confirmed");
+
+    if (deviceConfig.externalSensorsEnabled)
+    {
+        if (!internalOffConfirmed)
+        {
+            Serial.println("[SENSORS][EXTERNAL] Acquisition skipped: INTERNAL power-off failed");
+        }
+        else
+        {
+            const bool railsOffBeforeLed = ExternalSensorPorts::off() &&
+                                           !BoardPower::isEnabled(BoardPower::Domain::SENSOR_INTERNAL) &&
+                                           !BoardPower::isEnabled(BoardPower::Domain::SENSOR_EXTERNAL_0) &&
+                                           !BoardPower::isEnabled(BoardPower::Domain::SENSOR_EXTERNAL_1);
+            bool ledOffConfirmed = false;
+            if (railsOffBeforeLed)
+            {
+                ledOffConfirmed = !BoardPower::isEnabled(BoardPower::Domain::LED) ||
+                                  (StatusLed::set(StatusLed::Color::OFF) &&
+                                   !BoardPower::isEnabled(BoardPower::Domain::LED));
+            }
+
+            if (!railsOffBeforeLed)
+            {
+                Serial.println("[SENSORS][EXTERNAL] Acquisition skipped: sensor rails OFF could not be confirmed");
+            }
+            else if (!ledOffConfirmed)
+            {
+                Serial.println("[SENSORS][EXTERNAL] Acquisition skipped: LED domain OFF failed");
+            }
+            else
+            {
+                Serial.println("[SENSORS][EXTERNAL] LED domain OFF");
+                PHASE_BEGIN(SensorExternal0);
+                const bool e0CleanupOk = acquireExternalSlot(
+                    true, ExternalSensorPorts::Port::E0, data.e0, true);
+                PHASE_END(SensorExternal0);
+                const bool e0OffConfirmed = e0CleanupOk &&
+                                            !BoardPower::isEnabled(BoardPower::Domain::SENSOR_INTERNAL) &&
+                                            !BoardPower::isEnabled(BoardPower::Domain::SENSOR_EXTERNAL_0) &&
+                                            !BoardPower::isEnabled(BoardPower::Domain::SENSOR_EXTERNAL_1) &&
+                                            !BoardPower::isEnabled(BoardPower::Domain::LED);
+                if (!e0OffConfirmed)
+                {
+                    Serial.println("[SENSORS][E1] Acquisition skipped: E0 power-off failed");
+                }
+                else
+                {
+                    PHASE_BEGIN(SensorExternal1);
+                    acquireExternalSlot(true, ExternalSensorPorts::Port::E1, data.e1, false);
+                    PHASE_END(SensorExternal1);
+                }
+            }
+        }
+    }
+
+    // Make a final best-effort shutdown for every return/error path. The
+    // helper never enables more than one sensor domain at a time.
+    if (!ExternalSensorPorts::off())
+        Serial.println("[SENSORS] Final sensor power-down could not be confirmed");
+
+    const SensorChannelData *validChannels[3] = {
+        &data.internal, &data.e0, &data.e1
+    };
+    float temperatureSum = 0.0f;
+    float humiditySum = 0.0f;
+    float pressureSum = 0.0f;
+    float co2Sum = 0.0f;
+    uint8_t validBmeCount = 0U;
+    const char *validSlotNames[3] = {"INTERNAL", "E0", "E1"};
+    Serial.print("[SENSORS] Valid BME slots:");
+    for (uint8_t i = 0U; i < 3U; ++i)
+    {
+        if (!validChannels[i]->bmeValid)
+            continue;
+        temperatureSum += validChannels[i]->temperature;
+        humiditySum += validChannels[i]->humidity;
+        pressureSum += validChannels[i]->pressure;
+        co2Sum += validChannels[i]->co2Equivalent;
+        ++validBmeCount;
+        Serial.printf(" %s", validSlotNames[i]);
+    }
+    if (validBmeCount == 0U)
+        Serial.print(" NONE");
+    Serial.println();
+
+    data.environmentalValid = validBmeCount > 0U;
+    if (data.environmentalValid)
+    {
+        const float count = static_cast<float>(validBmeCount);
+        data.temperature = temperatureSum / count;
+        data.humidity = humiditySum / count;
+        data.pressure = pressureSum / count;
+        data.co2Equivalent = co2Sum / count;
+        data.dewPoint = calculateDewPoint(data.temperature, data.humidity);
+    }
+    else
+    {
+        Serial.println("[SENSORS] Measurement: FAILED (no valid BME slot)");
+        checkBmeStatus();
+    }
+    updateBrightnessAverage(data);
+    if (data.brightnessValid)
+        Serial.printf("[SENSORS] Brightness: %.1f lux (average of valid light sensors)\n", data.brightness);
+    else
+        Serial.println("[SENSORS] Brightness: no valid light sensor");
+
+    updatePowerReadings();
+    float normalizedSoc = NAN;
+    data.fuelGaugeValid = latestFuelGauge.valid;
+    data.batterySocValid = data.fuelGaugeValid &&
+                           normalizeBatterySoc(latestFuelGauge.stateOfCharge, normalizedSoc);
+    data.batteryVoltage = data.fuelGaugeValid ? latestFuelGauge.voltage : NAN;
+    data.batteryPresent = latestFuelGauge.valid && latestFuelGauge.voltage > 2.0f;
+    data.batteryStateOfCharge = data.batterySocValid ? normalizedSoc : NAN;
+    data.batteryRatePercentPerHour = data.fuelGaugeValid
+                                         ? latestFuelGauge.ratePercentPerHour
+                                         : NAN;
+    data.chargerValid = latestCharger.valid;
+    if (data.chargerValid)
+    {
+        data.chargerState = latestCharger.chargeState;
+        data.externalPowerPresent = latestCharger.inputPowerGood;
+        data.chargerFault = latestCharger.fault;
+    }
+    return data;
+}

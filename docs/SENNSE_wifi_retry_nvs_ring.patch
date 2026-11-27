@@ -1,0 +1,365 @@
+diff -ruN a/src/app/transmission.cpp src/app/transmission.cpp
+--- a/src/app/transmission.cpp	2026-11-27 23:01:04
++++ b/src/app/transmission.cpp	2026-11-27 22:55:35
+@@ -138,17 +138,20 @@
+     for (uint8_t attempt = 1; attempt <= WIFI_ATTEMPTS; ++attempt)
+     {
+         Serial.printf("[NETWORK] Wi-Fi attempt %u/%u\n", attempt, WIFI_ATTEMPTS);
+-        if (connectWiFiForTransmission())
+-        {
+-            const bool sent = sendOverThingsBoard(sample, sampleBuffered, "WiFi", currentSampleValid);
+-            PHASE_BEGIN(WiFiStop);
+-            disconnectWiFiForPowerSaving();
+-            PHASE_END(WiFiStop);
+-            return sent;
+-        }
++        const WiFiConnectResult result = connectWiFiForTransmission();
++        const bool sent = result == WiFiConnectResult::Ready &&
++                          sendOverThingsBoard(sample, sampleBuffered, "WiFi", currentSampleValid);
+         PHASE_BEGIN(WiFiStop);
+         disconnectWiFiForPowerSaving();
+         PHASE_END(WiFiStop);
++        // Only a failed association is worth another attempt: the cloud
++        // connection was already retried on the open Wi-Fi session.
++        if (result != WiFiConnectResult::NotAssociated)
++        {
++            if (result == WiFiConnectResult::CloudUnreachable)
++                Serial.println("[NETWORK] Wi-Fi up but ThingsBoard unreachable; no further Wi-Fi attempts");
++            return sent;
++        }
+     }
+     return false;
+ }
+diff -ruN a/src/core/data_buffer.cpp src/core/data_buffer.cpp
+--- a/src/core/data_buffer.cpp	2026-11-27 23:01:04
++++ b/src/core/data_buffer.cpp	2026-11-27 22:56:20
+@@ -21,8 +21,32 @@
+ static constexpr const char* DATA_BUFFER_NAMESPACE = "data_buffer";
+ static constexpr const char* DATA_BUFFER_SCHEMA_KEY = "schema";
+ 
++// The backlog is a circular queue of MAX_BUFFERED_READINGS slots ("d0".."d4"):
++// "head" is the slot of the oldest record and "count" the number of records.
++// Adding or removing records rewrites one slot and one index, never the whole
++// queue (NVS wear). A backlog written before "head" existed has head = 0,
++// which is the same linear layout.
++static constexpr const char* BUFFER_HEAD_KEY = "head";
++static constexpr const char* BUFFER_COUNT_KEY = "count";
+ 
++static void slotKey(uint32_t slot, char (&key)[8])
++{
++    snprintf(key, sizeof(key), "d%u", static_cast<unsigned>(slot % MAX_BUFFERED_READINGS));
++}
+ 
++static uint32_t readHead(Preferences &prefs)
++{
++    return prefs.getUInt(BUFFER_HEAD_KEY, 0U) % MAX_BUFFERED_READINGS;
++}
++
++static uint32_t readCount(Preferences &prefs)
++{
++    const uint32_t count = prefs.getUInt(BUFFER_COUNT_KEY, 0U);
++    return count <= MAX_BUFFERED_READINGS ? count : MAX_BUFFERED_READINGS;
++}
++
++
++
+ RTC_DATA_ATTR uint32_t cycleTick = 0;
+ 
+ static constexpr const char* RECORD_SEQUENCE_NAMESPACE = "record_seq";
+@@ -53,11 +77,18 @@
+     }
+     if (prefs.isKey("count") && !prefs.remove("count"))
+         cleared = false;
++    if (prefs.isKey(BUFFER_HEAD_KEY) && !prefs.remove(BUFFER_HEAD_KEY))
++        cleared = false;
+     return cleared;
+ }
+ 
+ static bool ensureBufferSchema()
+ {
++    // Checked once per boot: the schema cannot change while the firmware runs.
++    static bool checked = false;
++    if (checked)
++        return true;
++
+     Preferences prefs;
+     if (!prefs.begin(DATA_BUFFER_NAMESPACE, false))
+     {
+@@ -82,6 +113,7 @@
+         storedVersion == DataBufferRecord::SCHEMA_VERSION)
+     {
+         prefs.end();
++        checked = true;
+         return true;
+     }
+     if (action == DataBufferRecord::SchemaAction::PRESERVE)
+@@ -116,6 +148,7 @@
+ 
+     SENNSE_DEBUG_PRINTF("[BUFFER] NVS schema initialized to V%u\n",
+                         static_cast<unsigned>(DataBufferRecord::SCHEMA_VERSION));
++    checked = true;
+     return true;
+ }
+ 
+@@ -130,7 +163,7 @@
+     Preferences prefs;
+     if (!beginPreferencesReadOnlyIfPresent(prefs, DATA_BUFFER_NAMESPACE))
+         return 0;
+-    uint32_t count = prefs.getUInt("count", 0);
++    const uint32_t count = readCount(prefs);
+     prefs.end();
+     return count;
+ }
+@@ -141,62 +174,55 @@
+  * @return true if successfully buffered, false if buffer full or error
+  */
+ static bool bufferReading(const Data& data) {
+-    uint32_t count = getBufferCount();
+-    const bool overflow = count >= MAX_BUFFERED_READINGS;
+-    
++    if (!ensureBufferSchema())
++        return false;
++
+     char jsonStr[DataBufferRecord::JSON_TEXT_CAPACITY];
+     size_t len = 0U;
+     if (!DataBufferRecord::serialize(data, jsonStr, sizeof(jsonStr), len))
+         len = 0U;
+-    
+     if (len == 0) {
+         SENNSE_DEBUG_PRINTLN("[BUFFER] Failed to serialize reading for buffer");
+         return false;
+     }
+ 
+-    if (overflow) {
+-        // The oldest record leaves the queue; it remains on the microSD card only.
++    // The oldest record leaves the queue when it is full; it remains on the
++    // microSD card only.
++    if (getBufferCount() >= MAX_BUFFERED_READINGS) {
+         Data discarded{};
+         int64_t discardedTimestamp = 0;
+         if (getBufferedReading(0, discarded, discardedTimestamp))
+             SdLog::noteDiscarded(discarded);
+-
+-        // Shift readings using the same NVS string type used by enqueue/dequeue.
+-        Preferences prefs;
+-        if (!prefs.begin(DATA_BUFFER_NAMESPACE, false))
+-            return false;
+-        for (uint32_t i = 0; i < MAX_BUFFERED_READINGS - 1; ++i) {
+-            char keyFrom[16], keyTo[16];
+-            snprintf(keyFrom, sizeof(keyFrom), "d%u", i + 1);
+-            snprintf(keyTo, sizeof(keyTo), "d%u", i);
+-            String value = prefs.getString(keyFrom, "");
+-            if (value.length() > 0)
+-                prefs.putString(keyTo, value);
+-        }
+-        prefs.end();
+-        count = MAX_BUFFERED_READINGS - 1;
+     }
+-    
+-    // Store in Preferences
++
+     Preferences prefs;
+     if (!prefs.begin(DATA_BUFFER_NAMESPACE, false))
+         return false;
+-    
+-    char key[16];
+-    snprintf(key, sizeof(key), "d%u", count);
++    const uint32_t head = readHead(prefs);
++    const uint32_t count = readCount(prefs);
++    const bool overflow = count >= MAX_BUFFERED_READINGS;
++
++    // Full queue: the new record takes the oldest slot and head moves on.
++    char key[8];
++    slotKey(overflow ? head : head + count, key);
+     const bool stored = prefs.putString(key, jsonStr) > 0;
+-    if (stored)
+-        prefs.putUInt("count", count + 1);
+-    
++    if (stored) {
++        if (overflow)
++            prefs.putUInt(BUFFER_HEAD_KEY, (head + 1U) % MAX_BUFFERED_READINGS);
++        else
++            prefs.putUInt(BUFFER_COUNT_KEY, count + 1U);
++    }
+     prefs.end();
+-    
++
+     if (stored && overflow)
+         Serial.println("[BUFFER] OVERFLOW: oldest sample discarded");
+     if (stored)
+-        SENNSE_DEBUG_PRINTF("[BUFFER] Sample added | pending: %u/%u\n", count + 1, MAX_BUFFERED_READINGS);
++        SENNSE_DEBUG_PRINTF("[BUFFER] Sample added | pending: %u/%u\n",
++                            overflow ? MAX_BUFFERED_READINGS : count + 1U, MAX_BUFFERED_READINGS);
+     return stored;
+ }
+ 
++
+ bool bufferCurrentReading(const Data& data) {
+     if (!data.timestampValid) {
+         SENNSE_DEBUG_PRINTLN("[BUFFER] Buffering without an absolute timestamp; timestampValid remains false");
+@@ -220,10 +246,9 @@
+     Preferences prefs;
+     if (!beginPreferencesReadOnlyIfPresent(prefs, DATA_BUFFER_NAMESPACE))
+         return false;
+-    
+-    char key[16];
+-    snprintf(key, sizeof(key), "d%u", index);
+-    
++
++    char key[8];
++    slotKey(readHead(prefs) + index, key);
+     String jsonStr = prefs.getString(key, "");
+     prefs.end();
+     
+@@ -253,58 +278,26 @@
+ }
+ 
+ /**
+- * @brief Clear all buffered readings
+- */
+-static void clearBuffer() {
+-    Preferences prefs;
+-    if (!prefs.begin(DATA_BUFFER_NAMESPACE, false))
+-        return;
+-    if (!clearBufferRecords(prefs))
+-        SENNSE_DEBUG_PRINTLN("[BUFFER][ERROR] Failed to remove all buffered record keys");
+-    prefs.end();
+-}
+-
+-/**
+  * @brief Remove the first N readings from buffer (after successful send)
+- * @param count Number of readings to remove from the beginning
++ *
++ * Only the queue indexes change; the slots are overwritten by later records.
++ * @param removeCount Number of readings to remove from the beginning
+  */
+ void removeBufferedReadings(uint32_t removeCount) {
+-    uint32_t totalCount = getBufferCount();
++    const uint32_t totalCount = getBufferCount();
+     if (removeCount == 0 || totalCount == 0)
+         return;
+-    if (removeCount >= totalCount) {
+-        clearBuffer();
+-        SENNSE_DEBUG_PRINTF("[BUFFER] %u sample(s) dequeued | pending: 0/%u\n", totalCount, MAX_BUFFERED_READINGS);
+-        return;
+-    }
+-    
++
+     Preferences prefs;
+-    prefs.begin(DATA_BUFFER_NAMESPACE, false);
+-    
+-    // Shift remaining readings to the beginning
+-    uint32_t remaining = totalCount - removeCount;
+-    for (uint32_t i = 0; i < remaining; i++) {
+-        char keyFrom[16], keyTo[16];
+-        snprintf(keyFrom, sizeof(keyFrom), "d%u", i + removeCount);
+-        snprintf(keyTo, sizeof(keyTo), "d%u", i);
+-        
+-        String data = prefs.getString(keyFrom, "");
+-        if (data.length() > 0) {
+-            prefs.putString(keyTo, data);
+-        }
+-    }
+-    
+-    // Clear old keys
+-    for (uint32_t i = remaining; i < totalCount; i++) {
+-        char key[16];
+-        snprintf(key, sizeof(key), "d%u", i);
+-        prefs.remove(key);
+-    }
+-    
+-    prefs.putUInt("count", remaining);
++    if (!prefs.begin(DATA_BUFFER_NAMESPACE, false))
++        return;
++    const uint32_t removed = removeCount < totalCount ? removeCount : totalCount;
++    const uint32_t remaining = totalCount - removed;
++    prefs.putUInt(BUFFER_HEAD_KEY, remaining == 0U ? 0U : (readHead(prefs) + removed) % MAX_BUFFERED_READINGS);
++    prefs.putUInt(BUFFER_COUNT_KEY, remaining);
+     prefs.end();
+-    
+-    SENNSE_DEBUG_PRINTF("[BUFFER] %u sample(s) dequeued | pending: %u/%u\n", removeCount, remaining, MAX_BUFFERED_READINGS);
++
++    SENNSE_DEBUG_PRINTF("[BUFFER] %u sample(s) dequeued | pending: %u/%u\n", removed, remaining, MAX_BUFFERED_READINGS);
+ }
+ 
+ /**
+diff -ruN a/src/core/network.cpp src/core/network.cpp
+--- a/src/core/network.cpp	2026-11-27 23:01:04
++++ b/src/core/network.cpp	2026-11-27 22:55:35
+@@ -386,7 +386,7 @@
+     return true;
+ }
+ 
+-bool connectWiFiForTransmission()
++WiFiConnectResult connectWiFiForTransmission()
+ {
+     PHASE_BEGIN(WiFiAssociate);
+     Serial.println("[WIFI] Connecting");
+@@ -418,7 +418,7 @@
+     {
+         PHASE_END(WiFiAssociate);
+         Serial.println("[WIFI] Connection: FAILED");
+-        return false;
++        return WiFiConnectResult::NotAssociated;
+     }
+ 
+     const unsigned long wifiStartTime = millis();
+@@ -458,7 +458,7 @@
+                 tb->loop();
+                 delay(100);
+                 PHASE_END(CloudConnect);
+-                return true;
++                return WiFiConnectResult::Ready;
+             }
+             SENNSE_DEBUG_PRINTF("ThingsBoard connection attempt %d failed\n", attempt);
+             if (attempt < 3)
+@@ -467,13 +467,13 @@
+         PHASE_END(CloudConnect);
+ 
+         Serial.println("[NETWORK] Cloud connection: FAILED");
+-        return false;
++        return WiFiConnectResult::CloudUnreachable;
+     }
+ 
+     Serial.println("[WIFI] Connection: FAILED");
+     if (lastWiFiDisconnectReason == WIFI_REASON_NO_AP_FOUND)
+         scanAfterNoApFound();
+-    return false;
++    return WiFiConnectResult::NotAssociated;
+ }
+ 
+ void disconnectWiFiForPowerSaving()
+diff -ruN a/src/core/serial_log.cpp src/core/serial_log.cpp
+--- a/src/core/serial_log.cpp	2026-11-27 23:01:04
++++ b/src/core/serial_log.cpp	2026-11-27 22:55:41
+@@ -49,8 +49,9 @@
+     else if (data.batteryPresent)
+     {
+         if (data.batterySocValid)
+-            Serial.printf("[POWER] Battery: %.1f%% (%.3f V)",
+-                          data.batteryStateOfCharge, data.batteryVoltage);
++            Serial.printf("[POWER] Battery: %.1f%% (%.3f V, %+.1f %%/h)",
++                          data.batteryStateOfCharge, data.batteryVoltage,
++                          data.batteryRatePercentPerHour);
+         else
+             Serial.printf("[POWER] Battery: SOC invalid (%.1f%%) | %.3f V",
+                           data.batteryStateOfCharge, data.batteryVoltage);
+diff -ruN a/src/include/network.h src/include/network.h
+--- a/src/include/network.h	2026-11-27 23:01:04
++++ b/src/include/network.h	2026-11-27 22:55:35
+@@ -29,7 +29,14 @@
+ String getNetworkIP();
+ String getNetworkMAC();
+ bool connectToThingsBoard();
+-bool connectWiFiForTransmission();
++/** @brief Outcome of connectWiFiForTransmission(). */
++enum class WiFiConnectResult
++{
++    Ready,           // Wi-Fi up and ThingsBoard connected
++    NotAssociated,   // the station did not join the network (retrying may help)
++    CloudUnreachable // Wi-Fi up, ThingsBoard refused or unreachable (re-associating does not help)
++};
++WiFiConnectResult connectWiFiForTransmission();
+ void disconnectWiFiForPowerSaving();
+ 
+ #endif // NETWORK_H

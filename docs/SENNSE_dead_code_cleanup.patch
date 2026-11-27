@@ -1,0 +1,942 @@
+diff -ruN a/src/app/application.cpp src/app/application.cpp
+--- a/src/app/application.cpp	2026-11-27 22:44:33
++++ b/src/app/application.cpp	2026-11-27 22:43:30
+@@ -205,7 +205,7 @@
+     }
+ 
+     PHASE_BEGIN(QueueWrite);
+-    const bool sampleBuffered = bufferCurrentReading(record, cycleTick, baseIntervalSeconds());
++    const bool sampleBuffered = bufferCurrentReading(record);
+     PHASE_END(QueueWrite);
+     printBufferStatus();
+ 
+diff -ruN a/src/app/user_button.cpp src/app/user_button.cpp
+--- a/src/app/user_button.cpp	2026-11-27 22:44:33
++++ b/src/app/user_button.cpp	2026-11-27 22:43:09
+@@ -11,7 +11,6 @@
+ #include "logging.h"
+ #include "onboarding.h"
+ #include "pins.h"
+-#include "preferences_utils.h"
+ #include "thingsboard_client.h"
+ 
+ namespace UserButton
+@@ -154,10 +153,8 @@
+ 
+ void performFactoryReset()
+ {
+-    Serial.printf("[RESET][FACTORY] ENTRY | requested by: %s | onboardingActive=%s | operationalMode=%s\n",
+-                  factoryResetSource, onboardingIsActive() ? "YES" : "NO",
+-                  operationalWebServerIsActive() ? "YES" : "NO");
+-    printNvsBlobStatus("FACTORY_RESET_ENTRY", "bsec", "state");
++    Serial.printf("[RESET][FACTORY] ENTRY | requested by: %s | onboardingActive=%s\n",
++                  factoryResetSource, onboardingIsActive() ? "YES" : "NO");
+ 
+     if (tb && tb->connected())
+         tb->disconnect();
+@@ -175,12 +172,8 @@
+     if (SPIFFS.exists(SPIFFS_WIFI_CA_FILE))
+         SPIFFS.remove(SPIFFS_WIFI_CA_FILE);
+ 
+-    SENNSE_DEBUG_PRINTLN("[RESET] Clearing BME688 calibration state");
+-    prefs.begin("bsec", false);
+-    prefs.clear();
+-    prefs.end();
+-
+-    // Erase the whole NVS partition: buffered samples, BSEC states, time reference.
++    // Erase the whole NVS partition: buffered samples, BSEC states, record sequence.
++    // (The configuration namespace was cleared above in case the erase fails.)
+     SENNSE_DEBUG_PRINTLN("[RESET] Erasing NVS");
+     nvs_flash_erase();
+     nvs_flash_init();
+diff -ruN a/src/core/config.cpp src/core/config.cpp
+--- a/src/core/config.cpp	2026-11-27 22:44:33
++++ b/src/core/config.cpp	2026-11-27 22:44:14
+@@ -638,8 +638,7 @@
+ 
+     // loraBegin() requires valid OTAA identifiers and key. A zero port is
+     // accepted because do_send() maps it to application port 2.
+-    const bool applicationPortValid = deviceConfig.loraAppPort == 0 ||
+-                                     deviceConfig.loraAppPort <= 223;
++    const bool applicationPortValid = deviceConfig.loraAppPort <= 223;
+     const bool loraConfigured =
+         deviceConfig.loraEnabled &&
+         isValidHexField(deviceConfig.loraDevEUI, 16) &&
+diff -ruN a/src/core/data_buffer.cpp src/core/data_buffer.cpp
+--- a/src/core/data_buffer.cpp	2026-11-27 22:44:33
++++ b/src/core/data_buffer.cpp	2026-11-27 22:43:34
+@@ -6,7 +6,6 @@
+ #include <ArduinoJson.h>
+ #include <Arduino_MQTT_Client.h>
+ #include <ThingsBoard.h>
+-#include <time.h>
+ #include <string.h>
+ #include "logging.h"
+ #include "preferences_utils.h"
+@@ -26,14 +25,6 @@
+ 
+ RTC_DATA_ATTR uint32_t cycleTick = 0;
+ 
+-// RTC memory variables to track time across deep sleep (fast access)
+-// These survive deep sleep but are lost on power reset
+-RTC_DATA_ATTR static int64_t rtc_lastNtpTimestamp = 0;   // Last NTP timestamp in ms
+-RTC_DATA_ATTR static uint32_t rtc_lastSyncTick = 0;      // Tick number when NTP was synced
+-
+-// Preferences namespace for NTP reference (survives power reset)
+-static constexpr const char* NTP_REF_NAMESPACE = "ntp_ref";
+-
+ static constexpr const char* RECORD_SEQUENCE_NAMESPACE = "record_seq";
+ static constexpr const char* RECORD_SEQUENCE_KEY = "next";
+ 
+@@ -129,145 +120,6 @@
+ }
+ 
+ /**
+- * @brief Save NTP reference to persistent storage (Preferences)
+- * This survives power resets unlike RTC memory
+- */
+-static void saveNtpReferenceToPersistent(int64_t timestamp, uint32_t tick) {
+-    Preferences prefs;
+-    if (prefs.begin(NTP_REF_NAMESPACE, false)) {
+-        prefs.putLong64("ts", timestamp);
+-        prefs.putUInt("tick", tick);
+-        prefs.end();
+-        SENNSE_DEBUG_PRINTF("[BUFFER] NTP reference saved to persistent storage: %lld ms at tick %u\n", timestamp, tick);
+-    }
+-}
+-
+-/**
+- * @brief Load NTP reference from persistent storage
+- * Call this at boot to restore NTP reference after power reset
+- */
+-static void loadNtpReferenceFromPersistent() {
+-    // If RTC memory already has valid data, no need to load
+-    if (rtc_lastNtpTimestamp > 0) {
+-        return;
+-    }
+-    
+-    Preferences prefs;
+-    if (beginPreferencesReadOnlyIfPresent(prefs, NTP_REF_NAMESPACE)) {
+-        int64_t savedTs = prefs.getLong64("ts", 0);
+-        uint32_t savedTick = prefs.getUInt("tick", 0);
+-        prefs.end();
+-        
+-        if (savedTs > 0) {
+-            rtc_lastNtpTimestamp = savedTs;
+-            rtc_lastSyncTick = savedTick;
+-            SENNSE_DEBUG_PRINTF("[BUFFER] NTP reference restored from persistent storage: %lld ms at tick %u\n", savedTs, savedTick);
+-        }
+-    }
+-}
+-
+-/**
+- * @brief Update NTP reference time - call this after successful NTP sync
+- * Saves to both RTC memory (fast) and Preferences (persistent)
+- * @param currentTick The current tick count
+- */
+-void updateNtpReference(uint32_t currentTick) {
+-    struct tm timeinfo;
+-    if (getLocalTime(&timeinfo, 1000)) {
+-        time_t now;
+-        time(&now);
+-        rtc_lastNtpTimestamp = (int64_t)now * 1000LL;
+-        rtc_lastSyncTick = currentTick;
+-        SENNSE_DEBUG_PRINTF("[BUFFER] NTP reference updated: %lld ms at tick %u\n", rtc_lastNtpTimestamp, rtc_lastSyncTick);
+-        
+-        // Also save to persistent storage for power reset recovery
+-        saveNtpReferenceToPersistent(rtc_lastNtpTimestamp, rtc_lastSyncTick);
+-    }
+-}
+-
+-/**
+- * @brief Get current time as Unix timestamp in milliseconds
+- * Uses direct NTP time if available, otherwise calculates based on last sync
+- * @param currentTick The current tick count
+- * @param baseIntervalSec The base interval in seconds
+- * @return Unix timestamp in milliseconds, or 0 if never synchronized
+- */
+-static int64_t getCurrentTimestampMs(uint32_t currentTick, uint32_t baseIntervalSec) {
+-    // First, try to get direct NTP time
+-    struct tm timeinfo;
+-    if (getLocalTime(&timeinfo, 100)) {
+-        time_t now;
+-        time(&now);
+-        int64_t directTs = (int64_t)now * 1000LL;
+-        // Update our reference while we have accurate time
+-        rtc_lastNtpTimestamp = directTs;
+-        rtc_lastSyncTick = currentTick;
+-        return directTs;
+-    }
+-    
+-    // If no direct NTP, calculate from last known reference
+-    if (rtc_lastNtpTimestamp > 0) {
+-        // Calculate elapsed ticks since last sync
+-        uint32_t elapsedTicks = currentTick - rtc_lastSyncTick;
+-        // Handle wrap-around (tick resets to 0 after send)
+-        // If current tick is less than last sync tick, we've wrapped
+-        if (currentTick < rtc_lastSyncTick) {
+-            // This is the number of ticks since reset - just use current tick
+-            elapsedTicks = currentTick;
+-        }
+-        int64_t elapsedMs = (int64_t)elapsedTicks * (int64_t)baseIntervalSec * 1000LL;
+-        int64_t calculatedTs = rtc_lastNtpTimestamp + elapsedMs;
+-        SENNSE_DEBUG_PRINTF("[BUFFER] Calculated timestamp: base=%lld + %u ticks * %u sec = %lld\n",
+-                      rtc_lastNtpTimestamp, elapsedTicks, baseIntervalSec, calculatedTs);
+-        return calculatedTs;
+-    }
+-    
+-    SENNSE_DEBUG_PRINTLN("[BUFFER][WARNING] ï¸ No NTP reference available - cannot calculate timestamp");
+-    return 0;
+-}
+-
+-/**
+- * @brief Legacy function for backward compatibility
+- * @deprecated Use getCurrentTimestampMs(currentTick, baseIntervalSec) instead
+- */
+-static int64_t getCurrentTimestampMs() {
+-    struct tm timeinfo;
+-    if (!getLocalTime(&timeinfo, 1000)) {
+-        SENNSE_DEBUG_PRINTLN("[BUFFER][WARNING] ï¸ Failed to get local time for timestamp");
+-        return 0;
+-    }
+-    
+-    time_t now;
+-    time(&now);
+-    // Convert to milliseconds
+-    return (int64_t)now * 1000LL;
+-}
+-
+-/**
+- * @brief Check if we have a valid time reference (either NTP or calculated)
+- * Also tries to load from persistent storage if RTC memory is empty
+- * @return true if time is available, false otherwise
+- */
+-static bool isTimeValid() {
+-    // Try direct NTP first
+-    struct tm timeinfo;
+-    if (getLocalTime(&timeinfo, 100)) {
+-        // Check if year is reasonable (after 2024)
+-        if (timeinfo.tm_year > 124) {  // tm_year is years since 1900
+-            return true;
+-        }
+-    }
+-    
+-    // If RTC memory is empty, try to load from persistent storage
+-    if (rtc_lastNtpTimestamp == 0) {
+-        loadNtpReferenceFromPersistent();
+-    }
+-    
+-    // If we have a stored reference (either RTC or loaded from Preferences)
+-    return (rtc_lastNtpTimestamp > 0);
+-}
+-
+-/**
+  * @brief Get buffered reading count from Preferences
+  * @return Number of buffered readings
+  */
+@@ -345,28 +197,6 @@
+     return stored;
+ }
+ 
+-/**
+- * @brief Buffer the current reading (signature retained for compatibility)
+- * @param data Sensor data to buffer
+- * @param currentTick Current tick count
+- * @param baseIntervalSec Base interval in seconds
+- * @return true if successfully buffered, false otherwise
+- */
+-bool bufferCurrentReading(const Data& data, uint32_t currentTick, uint32_t baseIntervalSec) {
+-    (void)currentTick;
+-    (void)baseIntervalSec;
+-    if (!data.timestampValid) {
+-        SENNSE_DEBUG_PRINTLN("[BUFFER] Buffering without an absolute timestamp; timestampValid remains false");
+-    }
+-    return bufferReading(data);
+-}
+-
+-/**
+- * @brief Buffer the current reading (legacy signature)
+- * @param data Sensor data to buffer
+- * @return true if successfully buffered, false otherwise
+- * @deprecated Use bufferCurrentReading(data, currentTick, baseIntervalSec) instead
+- */
+ bool bufferCurrentReading(const Data& data) {
+     if (!data.timestampValid) {
+         SENNSE_DEBUG_PRINTLN("[BUFFER] Buffering without an absolute timestamp; timestampValid remains false");
+diff -ruN a/src/core/network.cpp src/core/network.cpp
+--- a/src/core/network.cpp	2026-11-27 22:44:33
++++ b/src/core/network.cpp	2026-11-27 22:44:03
+@@ -3,9 +3,7 @@
+ 
+ #include <WiFi.h>
+ #include <esp_wpa2.h>
+-#include <ESP32Ping.h>
+ #include "pins.h"
+-#include "data_buffer.h"
+ #include "logging.h"
+ #include "config.h"
+ #include "thingsboard_client.h"
+@@ -31,8 +29,6 @@
+ namespace
+ {
+ bool wifi_connected = false;
+-// True while Wi-Fi is up for a scheduled transmission.
+-bool wifiConnectedForTransmission = false;
+ 
+ // The supplicant keeps a pointer to the CA buffer (it does not copy it), so the
+ // certificate must stay allocated for as long as the station may (re)connect.
+@@ -179,73 +175,25 @@
+     WiFi.scanDelete();
+ }
+ 
+-bool isHostAlive(const IPAddress &ip, uint16_t timeoutMs = 100)
++// Waits (up to timeoutMs) for the SNTP time requested with configTime().
++void waitForTimeSync(uint32_t timeoutMs)
+ {
+-    (void)timeoutMs; // Not supported by ESP32Ping; the library default is used.
+-    return Ping.ping(ip, 1);
++    struct tm timeInfo;
++    getLocalTime(&timeInfo, timeoutMs);
+ }
+ 
+-IPAddress findAvailableIPInSubnet(const IPAddress &requested, uint8_t maxTries = 50)
++// Static address: gateway .1, /24 and Cloudflare DNS are assumed.
++bool applyStaticIPWiFi()
+ {
+-    const uint8_t a = requested[0], b = requested[1], c = requested[2];
+-    const uint8_t start = requested[3];
+-
+-    IPAddress candidate(a, b, c, start);
+-    if (!isHostAlive(candidate))
+-        return candidate;
+-
+-    uint8_t tries = 0;
+-    uint8_t octet = start;
+-    while (tries < maxTries)
+-    {
+-        octet = (octet >= 254) ? 2 : static_cast<uint8_t>(octet + 1);
+-        if (octet == 0 || octet == 1 || octet == 255)
+-            continue;
+-        candidate = IPAddress(a, b, c, octet);
+-        if (!isHostAlive(candidate))
+-            return candidate;
+-        tries++;
+-    }
+-    return requested;
+-}
+-
+-void applyStaticIPWithAutoIncrementETH()
+-{
+     if (deviceConfig.staticIP == IPAddress(0, 0, 0, 0))
+-        return;
+-
+-    const IPAddress requested = deviceConfig.staticIP;
+-    const IPAddress gateway(requested[0], requested[1], requested[2], 1);
+-    const IPAddress subnet(255, 255, 255, 0);
+-    const IPAddress dns1(1, 1, 1, 1);
+-    const IPAddress dns2(1, 0, 0, 1);
+-
+-    SENNSE_DEBUG_PRINTLN("[NETWORK] Checking for an available Ethernet address");
+-    const IPAddress chosen = findAvailableIPInSubnet(requested);
+-    if (chosen != requested)
+-        SENNSE_DEBUG_PRINTLN("[NETWORK] Requested Ethernet address is in use; selecting an available address");
+-    if (ETH.config(chosen, gateway, subnet, dns1, dns2))
+-        SENNSE_DEBUG_PRINTLN("[NETWORK] Ethernet static address configured");
+-    else
+-        SENNSE_DEBUG_PRINTLN("[NETWORK] ERROR: Failed to apply ETH static IP");
+-}
+-
+-bool applyStaticIPWithAutoIncrementWiFi()
+-{
+-    if (deviceConfig.staticIP == IPAddress(0, 0, 0, 0))
+         return true;
+ 
+-    const IPAddress requested = deviceConfig.staticIP;
+-    const IPAddress gateway(requested[0], requested[1], requested[2], 1);
++    const IPAddress chosen = deviceConfig.staticIP;
++    const IPAddress gateway(chosen[0], chosen[1], chosen[2], 1);
+     const IPAddress subnet(255, 255, 255, 0);
+     const IPAddress dns1(1, 1, 1, 1);
+     const IPAddress dns2(1, 0, 0, 1);
+ 
+-    SENNSE_DEBUG_PRINTLN("[NETWORK] Checking for an available Wi-Fi address");
+-    const IPAddress chosen = findAvailableIPInSubnet(requested);
+-    if (chosen != requested)
+-        SENNSE_DEBUG_PRINTLN("[NETWORK] Requested Wi-Fi address is in use; selecting an available address");
+-
+     if (WiFi.isConnected())
+     {
+         WiFi.disconnect(true);
+@@ -381,11 +329,6 @@
+ }
+ 
+ 
+-bool isNetworkConnected()
+-{
+-    return eth_connected || wifi_connected;
+-}
+-
+ const char *getConnectionTypeString()
+ {
+     switch (current_connection)
+@@ -397,17 +340,6 @@
+     }
+ }
+ 
+-void disconnectNetwork()
+-{
+-    if (current_connection == ETHERNET)
+-    {
+-        eth_connected = false;
+-        digitalWrite(PIN_EN_LAN, LOW);
+-    }
+-    else if (current_connection == WIFI)
+-        WiFi.disconnect(true);
+-}
+-
+ String getNetworkMAC()
+ {
+     return (current_connection == ETHERNET) ? ETH.macAddress() : WiFi.macAddress();
+@@ -439,7 +371,7 @@
+         SENNSE_DEBUG_PRINTLN("[NETWORK] Syncing NTP time...");
+         configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+         delay(500);
+-        updateNtpReference(cycleTick);
++        waitForTimeSync(1000);
+ 
+         tb->sendAttributeData("macAddress", getNetworkMAC().c_str());
+         tb->sendAttributeData("connectionType", getConnectionTypeString());
+@@ -467,7 +399,6 @@
+         delay(1000);
+     }
+ 
+-    wifiConnectedForTransmission = false;
+     wifi_connected = false;
+     if (tb && tb->connected())
+     {
+@@ -480,7 +411,7 @@
+     delay(100);
+     if (deviceConfig.staticIP != IPAddress(0, 0, 0, 0))
+     {
+-        const bool ok = applyStaticIPWithAutoIncrementWiFi();
++        const bool ok = applyStaticIPWiFi();
+         wifi_connected = ok && (WiFi.status() == WL_CONNECTED);
+     }
+     else if (!beginWiFiStation())
+@@ -510,7 +441,6 @@
+     {
+         SENNSE_DEBUG_PRINTLN("[NETWORK] WiFi connected for transmission");
+         SENNSE_DEBUG_PRINTF("[NETWORK] Wi-Fi signal: %d dBm\n", WiFi.RSSI());
+-        wifiConnectedForTransmission = true;
+         PHASE_BEGIN(CloudConnect);
+         delay(500);
+         SENNSE_DEBUG_PRINTLN("[NETWORK] Connecting to ThingsBoard");
+@@ -524,7 +454,7 @@
+                 SENNSE_DEBUG_PRINTLN("[NETWORK] Syncing NTP time...");
+                 configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+                 delay(500);
+-                updateNtpReference(cycleTick);
++                waitForTimeSync(1000);
+                 tb->loop();
+                 delay(100);
+                 PHASE_END(CloudConnect);
+@@ -537,14 +467,12 @@
+         PHASE_END(CloudConnect);
+ 
+         Serial.println("[NETWORK] Cloud connection: FAILED");
+-        wifiConnectedForTransmission = false;
+         return false;
+     }
+ 
+     Serial.println("[WIFI] Connection: FAILED");
+     if (lastWiFiDisconnectReason == WIFI_REASON_NO_AP_FOUND)
+         scanAfterNoApFound();
+-    wifiConnectedForTransmission = false;
+     return false;
+ }
+ 
+@@ -565,7 +493,6 @@
+     }
+     WiFi.mode(WIFI_OFF);
+     delay(500);
+-    wifiConnectedForTransmission = false;
+     wifi_connected = false;
+     SENNSE_DEBUG_PRINTLN("[NETWORK] WiFi disconnected - power saving mode active");
+ }
+diff -ruN a/src/core/onboarding.cpp src/core/onboarding.cpp
+--- a/src/core/onboarding.cpp	2026-11-27 22:44:33
++++ b/src/core/onboarding.cpp	2026-11-27 22:43:09
+@@ -2,10 +2,7 @@
+ #include <WiFi.h>
+ #include <WebServer.h>
+ #include <DNSServer.h>
+-#include <ETH.h>
+ #include "config.h"
+-#include "network.h"
+-#include "preferences_utils.h"
+ #include <SPIFFS.h>
+ 
+ namespace
+@@ -24,7 +21,6 @@
+ WebServer webServer(80);
+ DNSServer dnsServer;
+ bool onboardingActive = false;
+-bool isOperationalMode = false;
+ } // namespace
+ 
+ static void handleRoot();
+@@ -34,9 +30,9 @@
+ static void handleRestart();
+ static void handleNotFound();
+ static bool isAuthenticated();
+-static String generateLoginPage(bool isOperational);
+-static String generateConfigPage(bool isOperational);
+-static String generateSuccessPage(bool isOperational);
++static String generateLoginPage();
++static String generateConfigPage();
++static String generateSuccessPage();
+ 
+ // Escapes a value for use inside an HTML attribute.
+ static String htmlEscape(const char *value)
+@@ -70,15 +66,9 @@
+     return onboardingActive;
+ }
+ 
+-bool operationalWebServerIsActive()
+-{
+-    return isOperationalMode;
+-}
+-
+ // Start onboarding mode.
+ void startOnboarding()
+ {
+-    printNvsBlobStatus("BEFORE_ONBOARDING", "bsec", "state");
+     Serial.println("[ONBOARDING] Starting onboarding mode...");
+ 
+     // Stop any existing connections
+@@ -118,7 +108,6 @@
+         Serial.println("[ONBOARDING] Connect to WiFi network and navigate to http://192.168.4.1");
+ 
+         onboardingActive = true;
+-        printNvsBlobStatus("ONBOARDING_ACTIVE", "bsec", "state");
+     }
+     else
+     {
+@@ -154,57 +143,10 @@
+     webServer.handleClient();
+ }
+ 
+-// Start the configuration server on the Ethernet interface.
+-
+-void startOperationalWebServer()
+-{
+-    if (isNetworkConnected() && current_connection == ETHERNET)
+-    {
+-        printNvsBlobStatus("BEFORE_OPERATIONAL_CONFIG", "bsec", "state");
+-        Serial.println("[ONBOARDING] Starting operational web server...");
+-
+-        // Set operational mode
+-        isOperationalMode = true;
+-        printNvsBlobStatus("OPERATIONAL_CONFIG_ACTIVE", "bsec", "state");
+-
+-        // Tell the web server to collect Cookie headers
+-        const char *headerNames[] = {"Cookie"};
+-        webServer.collectHeaders(headerNames, 1);
+-
+-        // Same routes as onboarding, but different behavior
+-        webServer.on("/", handleRoot);
+-        webServer.on("/login", HTTP_POST, handleLogin);
+-        webServer.on("/config", handleConfig);
+-        webServer.on("/save", HTTP_POST, handleSave);
+-        webServer.on("/restart", handleRestart);
+-        webServer.onNotFound(handleNotFound);
+-
+-        webServer.begin();
+-        Serial.print("[ONBOARDING] Operational web server started at: http://");
+-        Serial.println(ETH.localIP());
+-    }
+-    else
+-    {
+-        Serial.println("[ONBOARDING] ERROR: Cannot start operational web server - no Ethernet connection");
+-    }
+-}
+-
+-// Stop the Ethernet configuration server.
+-void stopOperationalWebServer()
+-{
+-    if (isOperationalMode)
+-    {
+-        Serial.println("[ONBOARDING] Stopping operational web server...");
+-        webServer.stop();
+-        isOperationalMode = false;
+-        Serial.println("[ONBOARDING] Operational web server stopped");
+-    }
+-}
+-
+-// Validate the session cookie for the active configuration mode.
++// Validate the session cookie.
+ static bool isAuthenticated()
+ {
+-    String cookieValue = isOperationalMode ? "auth=sennse_operational" : "auth=sennse_authenticated";
++    const char *cookieValue = "auth=sennse_authenticated";
+ 
+     bool hasCookie = webServer.hasHeader("Cookie");
+     String cookieHeader = hasCookie ? webServer.header("Cookie") : "";
+@@ -217,11 +159,11 @@
+ {
+     if (!isAuthenticated())
+     {
+-        webServer.send(200, "text/html; charset=utf-8", generateLoginPage(isOperationalMode));
++        webServer.send(200, "text/html; charset=utf-8", generateLoginPage());
+     }
+     else
+     {
+-        webServer.send(200, "text/html; charset=utf-8", generateConfigPage(isOperationalMode));
++        webServer.send(200, "text/html; charset=utf-8", generateConfigPage());
+     }
+ }
+ 
+@@ -229,14 +171,13 @@
+ {
+     if (webServer.hasArg("password") && webServer.arg("password") == ONBOARDING_WEB_PASSWORD)
+     {
+-        String cookieValue = isOperationalMode ? "auth=sennse_operational; Path=/" : "auth=sennse_authenticated; Path=/";
+-        webServer.sendHeader("Set-Cookie", cookieValue);
++        webServer.sendHeader("Set-Cookie", "auth=sennse_authenticated; Path=/");
+         webServer.sendHeader("Location", "/config");
+         webServer.send(302, "text/plain", "");
+     }
+     else
+     {
+-        String loginPage = generateLoginPage(isOperationalMode);
++        String loginPage = generateLoginPage();
+         loginPage.replace("</head>", "<script>alert('Incorrect password! Please try again.');</script></head>");
+         webServer.send(200, "text/html; charset=utf-8", loginPage);
+     }
+@@ -251,10 +192,8 @@
+         return;
+     }
+ 
+-    printNvsBlobStatus("CONFIG_PAGE_OPEN", "bsec", "state");
++    String configHTML = generateConfigPage();
+ 
+-    String configHTML = generateConfigPage(isOperationalMode);
+-
+     if (configHTML.length() == 0)
+     {
+         Serial.println("[ONBOARDING] ERROR: Configuration page generation failed");
+@@ -348,7 +287,11 @@
+     }
+     if (webServer.hasArg("max_message_size"))
+     {
+-        deviceConfig.maxMessageSize = webServer.arg("max_message_size").toInt();
++        // The field reaches the device since the HTML fix of 27/11/2026: keep
++        // the MQTT buffers in a range the client can allocate.
++        const long size = webServer.arg("max_message_size").toInt();
++        if (size >= 512 && size <= 8192)
++            deviceConfig.maxMessageSize = static_cast<uint32_t>(size);
+     }
+ 
+     // LoRaWAN configuration
+@@ -405,19 +348,14 @@
+     }
+     // LoRaWAN uses the same transmission interval (data_send_every).
+ 
+-    // Mark onboarding as completed (only for onboarding mode)
+-    if (!isOperationalMode)
+-    {
+-        deviceConfig.onboardingCompleted = true;
+-    }
++    deviceConfig.onboardingCompleted = true;
+ 
+     // Save configuration
+     const bool configSaved = saveConfig();
+-    printNvsBlobStatus("AFTER_CONFIG_SAVE", "bsec", "state");
+     if (configSaved)
+     {
+         Serial.println("[ONBOARDING] Configuration saved successfully");
+-        webServer.send(200, "text/html; charset=utf-8", generateSuccessPage(isOperationalMode));
++        webServer.send(200, "text/html; charset=utf-8", generateSuccessPage());
+     }
+     else
+     {
+@@ -441,10 +379,10 @@
+ }
+ 
+ // Generate login page
+-static String generateLoginPage(bool isOperational)
++static String generateLoginPage()
+ {
+-    String mode = isOperational ? "Device Settings" : "Setup";
+-    String description = isOperational ? "Please enter the password to access device settings." : "Please enter the setup password to configure your device.";
++    const String mode = "Setup";
++    const char *description = "Please enter the setup password to configure your device.";
+ 
+     String html = R"(
+ <!DOCTYPE html>
+@@ -534,31 +472,11 @@
+ }
+ 
+ // Generate configuration web page
+-static String generateConfigPage(bool isOperational)
++static String generateConfigPage()
+ {
+-    String title = isOperational ? "Device Settings" : "Device Setup";
+-    String welcomeMessage = isOperational ? "⚠️ Device is Running:</strong> This device is currently operational and sending data. Changes will be applied after restart." : "Welcome!</strong> Please configure your device settings below. All fields marked with * are required.";
++    const String title = "Device Setup";
++    const char *welcomeMessage = "Welcome!</strong> Please configure your device settings below. All fields marked with * are required.";
+ 
+-    String statusSection = "";
+-    if (isOperational)
+-    {
+-        statusSection = String(
+-                            "<div class=\"status-section\">"
+-                            "<h3>📊 Current Status</h3>"
+-                            "<div class=\"status-grid\">"
+-                            "<div class=\"status-item\"><div class=\"status-label\">Connection Type</div><div class=\"status-value\">") +
+-                        String(getConnectionTypeString()) +
+-                        "</div></div>"
+-                        "<div class=\"status-item\"><div class=\"status-label\">IP Address</div><div class=\"status-value\">" +
+-                        getNetworkIP() + "</div></div>"
+-                                         "<div class=\"status-item\"><div class=\"status-label\">MAC Address</div><div class=\"status-value\">" +
+-                        getNetworkMAC() + "</div></div>"
+-                                          "<div class=\"status-item\"><div class=\"status-label\">Firmware Version</div><div class=\"status-value\">" +
+-                        String(deviceConfig.firmwareVersion) + "</div></div>"
+-                                                               "</div>"
+-                                                               "</div>";
+-    }
+-
+     String html = String(
+                       "<!DOCTYPE html>"
+                       "<html lang=\"en\">"
+@@ -569,43 +487,36 @@
+                   title + String("</title>"
+                                  "<style>"
+                                  "body { font-family: Arial, sans-serif; max-width: ") +
+-                  String(isOperational ? "800px" : "600px") + String("; margin: 0 auto; padding: 20px; background:#f5f5f5; }"
++                  String("600px") + String("; margin: 0 auto; padding: 20px; background:#f5f5f5; }"
+                                                                      ".container { background:white; padding:30px; border-radius:10px; box-shadow:0 2px 10px rgba(0,0,0,0.1); }"
+                                                                      "h1 { color:#333; text-align:center; margin-bottom:30px; }"
+                                                                      ".info { background-color:#e7f3ff; border-left:4px solid #2196F3; padding:12px; border-radius:6px; margin-bottom:20px; }"
+                                                                      ".section { margin-bottom:25px; padding:20px; border:1px solid #ddd; border-radius:5px; background:#fafafa; }"
+-                                                                     ".status-section { margin-bottom:25px; padding:20px; border:1px solid #ddd; border-radius:5px; background:#f9f9f9; }"
+                                                                      ".section h3 { margin-top:0; color:#555; }"
+                                                                      "label { display:block; margin-bottom:5px; font-weight:bold; }"
+                                                                      "input[type=text], input[type=password], input[type=number] { width:100%; padding:10px; margin-bottom:15px; border:1px solid #ccc; border-radius:4px; box-sizing:border-box; }"
+                                                                      "button { background:#4CAF50; color:white; padding:12px 24px; border:none; border-radius:4px; cursor:pointer; font-size:16px; width:") +
+-                  String(isOperational ? "calc(50% - 10px)" : "100%") + String("; margin:5px; }"
+-                                                                               ".button-restart { background:#f44336; width:calc(50% - 10px); }"
+-                                                                               ".status-grid { display:grid; grid-template-columns:1fr 1fr; gap:15px; }"
+-                                                                               ".status-item { background:white; padding:15px; border-radius:5px; border-left:4px solid #4CAF50; }"
+-                                                                               ".status-label { font-weight:bold; color:#555; margin-bottom:5px; }"
+-                                                                               ".status-value { color:#333; font-size:16px; }"
++                  String("100%") + String("; margin:5px; }"
+                                                                                "</style>"
+                                                                                "</head>"
+                                                                                "<body>"
+                                                                                "<div class=\"container\">"
+                                                                                "<h1>") +
+-                  String(isOperational ? "⚙️" : "🌐") + String(" SENNSE CNR ") + title + String("</h1>"
++                  String("🌐") + String(" SENNSE CNR ") + title + String("</h1>"
+                                                                                                "<div class=\"info\"><strong>") +
+                   welcomeMessage + String("</strong></div>") +
+-                  statusSection +
+                   String(
+                       "<form action=\"/save\" method=\"POST\">"
+                       "<div class=\"section\">"
+                       "<h3>📶 WiFi Configuration</h3>"
+                       "<label for=\"wifi_ssid\">WiFi Network Name (SSID) ") +
+-                  String(!isOperational ? "*" : "") + String("</label>"
++                  String("*") + String("</label>"
+                                                              "<input type=\"text\" id=\"wifi_ssid\" name=\"wifi_ssid\" ") +
+-                  String(!isOperational ? "required" : "") + String(" placeholder=\"Enter WiFi network name\" value=\"") + htmlEscape(deviceConfig.wifiSSID) + String("\">"
++                  String("required") + String(" placeholder=\"Enter WiFi network name\" value=\"") + htmlEscape(deviceConfig.wifiSSID) + String("\">"
+                                                                                                                                                                   "<label for=\"wifi_password\">WiFi Password ") +
+-                  String(!isOperational ? "*" : "") + String("</label>"
++                  String("*") + String("</label>"
+                                                              "<input type=\"password\" id=\"wifi_password\" name=\"wifi_password\" ") +
+-                  String(!isOperational ? "required" : "") + String(" placeholder=\"Enter WiFi password\" autocomplete=\"off\" autocapitalize=\"off\" autocorrect=\"off\" spellcheck=\"false\" value=\"") + htmlEscape(deviceConfig.wifiPassword) + String("\">"
++                  String("required") + String(" placeholder=\"Enter WiFi password\" autocomplete=\"off\" autocapitalize=\"off\" autocorrect=\"off\" spellcheck=\"false\" value=\"") + htmlEscape(deviceConfig.wifiPassword) + String("\">"
+                                                                                                                                                                   "<label><input type=\"checkbox\" onclick=\"document.getElementById('wifi_password').type=this.checked?'text':'password'\"> Show password</label><br><br>"
+                                                                                                                                                                   "<label for=\"wifi_auth_mode\">Security</label>"
+                       "<select id=\"wifi_auth_mode\" name=\"wifi_auth_mode\">") +
+@@ -634,16 +545,16 @@
+                                                             "<div class=\"section\">"
+                                                             "<h3>☁️ ThingsBoard Configuration</h3>"
+                                                             "<label for=\"tb_token\">Device Token ") +
+-                  String(!isOperational ? "*" : "") + String("</label>"
++                  String("*") + String("</label>"
+                                                              "<input type=\"text\" id=\"tb_token\" name=\"tb_token\" ") +
+-                  String(!isOperational ? "required" : "") + String(" placeholder=\"Enter ThingsBoard device token\" value=\"") + String(deviceConfig.thingsBoardToken) + String("\">"
++                  String("required") + String(" placeholder=\"Enter ThingsBoard device token\" value=\"") + String(deviceConfig.thingsBoardToken) + String("\">"
+                                                                                                                                                                                  "<label for=\"tb_server\">Server Address</label>"
+                                                                                                                                                                                  "<input type=\"text\" id=\"tb_server\" name=\"tb_server\" value=\"") +
+                   String(deviceConfig.thingsBoardServer) + String("\" placeholder=\"demo.thingsboard.io\">"
+                                                                   "<label for=\"tb_port\">Server Port</label>"
+                                                                   "<input type=\"number\" id=\"tb_port\" name=\"tb_port\" value=\"") +
+                   String(deviceConfig.thingsBoardPort) + String("\" placeholder=\"1883\">") +
+-                  String(!isOperational ? String("<label for=\\\"max_message_size\\\">Max Message Size (bytes)</label><input type=\\\"number\\\" id=\\\"max_message_size\\\" name=\\\"max_message_size\\\" value=\"") + String(deviceConfig.maxMessageSize) + String("\" placeholder=\"1024\">") : "") +
++                  String("<label for=\"max_message_size\">Max Message Size (bytes)</label><input type=\"number\" id=\"max_message_size\" name=\"max_message_size\" min=\"512\" max=\"8192\" value=\"") + String(deviceConfig.maxMessageSize) + String("\" placeholder=\"1024\">") +
+                   String(
+                       "</div>"
+ 
+@@ -690,8 +601,7 @@
+                                                                     "</div>"
+ 
+                                                                     "<button type=\"submit\">💾 Save ") +
+-                  String(isOperational ? "Changes" : "Configuration & Restart") + String("</button>") +
+-                  String(isOperational ? "<button type=\"button\" class=\"button-restart\" onclick=\"if(confirm('Are you sure you want to restart the device?')) window.location.href='/restart'\">🔄 Restart Device</button>" : "") +
++                  String("Configuration & Restart</button>") +
+                   String(
+                       "</form>"
+                       "</div>"
+@@ -702,11 +612,11 @@
+ }
+ 
+ // Generate success page after configuration is saved
+-static String generateSuccessPage(bool isOperational)
++static String generateSuccessPage()
+ {
+-    String title = isOperational ? "Configuration Updated" : "Configuration Complete";
+-    String message = isOperational ? "Your configuration has been updated! The changes will take effect after the device restarts." : "Great! Your SENNSE CNR device has been configured successfully. The device will now restart and begin normal operation.";
+-    String nextSteps = isOperational ? "You can now safely close this page or restart the device manually using the button below." : "Please wait while your device restarts...";
++    const String title = "Configuration Complete";
++    const char *message = "Great! Your SENNSE CNR device has been configured successfully. The device will now restart and begin normal operation.";
++    const char *nextSteps = "Please wait while your device restarts...";
+ 
+     String html = R"(
+ <!DOCTYPE html>
+@@ -757,22 +667,6 @@
+             color: #4CAF50; 
+             font-size: 18px; 
+         }
+-        button { 
+-            background-color: #f44336; 
+-            color: white; 
+-            padding: 12px 24px; 
+-            border: none; 
+-            border-radius: 4px; 
+-            cursor: pointer; 
+-            font-size: 16px; 
+-            margin: 10px; 
+-        }
+-        button:hover { 
+-            opacity: 0.8; 
+-        }
+-        .button-back { 
+-            background-color: #2196F3; 
+-        }
+     </style>
+ </head>
+ <body>
+@@ -795,11 +689,7 @@
+         <p>)" + nextSteps +
+                   R"(</p>
+         
+-        )" + String(isOperational ? R"(
+-        <button onclick="window.location.href='/config';" class="button-back">⬅️ Back to Settings</button>
+-        <button onclick="if(confirm('Are you sure you want to restart the device?')) window.location.href='/restart'">🔄 Restart Now</button>
+-        )"
+-                                  : R"(
++        )" + String(R"(
+         <div class="countdown">
+             Device will restart automatically in <span id="countdown">10</span> seconds...
+         </div>
+diff -ruN a/src/include/data_buffer.h src/include/data_buffer.h
+--- a/src/include/data_buffer.h	2026-11-27 22:44:33
++++ b/src/include/data_buffer.h	2026-11-27 22:43:30
+@@ -10,14 +10,11 @@
+  * @brief Wake cycles since the last transmission attempt.
+  *
+  * Incremented once per wake and reset after a transmission attempt. Kept in
+- * RTC memory, so it survives deep sleep but not a power cycle. Buffered
+- * samples are time-stamped from this counter and the base interval.
++ * RTC memory, so it survives deep sleep but not a power cycle.
+  */
+ extern uint32_t cycleTick;
+ 
+-void updateNtpReference(uint32_t currentTick);
+-
+-bool bufferCurrentReading(const Data& data, uint32_t currentTick, uint32_t baseIntervalSec);
++/** @brief Appends @p data to the NVS backlog; the oldest record leaves when full. */
+ bool bufferCurrentReading(const Data& data);
+ 
+ uint32_t getBufferCount();
+diff -ruN a/src/include/network.h src/include/network.h
+--- a/src/include/network.h	2026-11-27 22:44:33
++++ b/src/include/network.h	2026-11-27 22:44:03
+@@ -25,11 +25,9 @@
+ void setupNetworkConnection();
+ bool startEthernetForTransmission(uint32_t timeoutMs);
+ void stopEthernetAfterTransmission();
+-bool isNetworkConnected();
+ const char *getConnectionTypeString();
+ String getNetworkIP();
+ String getNetworkMAC();
+-void disconnectNetwork();
+ bool connectToThingsBoard();
+ bool connectWiFiForTransmission();
+ void disconnectWiFiForPowerSaving();
+diff -ruN a/src/include/onboarding.h src/include/onboarding.h
+--- a/src/include/onboarding.h	2026-11-27 22:44:33
++++ b/src/include/onboarding.h	2026-11-27 22:42:35
+@@ -5,10 +5,6 @@
+ void stopOnboarding();
+ void handleWebServerLoop();
+ 
+-void startOperationalWebServer();
+-void stopOperationalWebServer();
+-
+ bool onboardingIsActive();
+-bool operationalWebServerIsActive();
+ 
+ #endif // ONBOARDING_H
+\ No newline at end of file
+diff -ruN a/src/include/preferences_utils.h src/include/preferences_utils.h
+--- a/src/include/preferences_utils.h	2026-11-27 22:44:33
++++ b/src/include/preferences_utils.h	2026-11-27 22:43:09
+@@ -28,44 +28,4 @@
+     return false;
+ }
+ 
+-// Reports whether a namespace and a blob key exist, and the blob size, without
+-// reading the blob contents or modifying NVS.
+-inline void printNvsBlobStatus(const char *checkpoint, const char *name, const char *key)
+-{
+-    nvs_handle_t handle;
+-    size_t blobSize = 0;
+-    const esp_err_t openErr = nvs_open(name, NVS_READONLY, &handle);
+-    if (openErr == ESP_ERR_NVS_NOT_FOUND)
+-    {
+-        Serial.printf("[NVS][%s] namespace=ABSENT namespace_error=%s(0x%X); key=NOT_CHECKED key_size=0\n",
+-                      checkpoint, esp_err_to_name(openErr), static_cast<unsigned int>(openErr));
+-        return;
+-    }
+-    if (openErr != ESP_OK)
+-    {
+-        Serial.printf("[NVS][%s] namespace=ERROR namespace_error=%s(0x%X); key=NOT_CHECKED key_size=0\n",
+-                      checkpoint, esp_err_to_name(openErr), static_cast<unsigned int>(openErr));
+-        return;
+-    }
+-
+-    const esp_err_t getErr = nvs_get_blob(handle, key, nullptr, &blobSize);
+-    if (getErr == ESP_OK)
+-    {
+-        Serial.printf("[NVS][%s] namespace=PRESENT namespace_error=ESP_OK(0); key=PRESENT key_size=%u key_error=ESP_OK(0)\n",
+-                      checkpoint, static_cast<unsigned int>(blobSize));
+-    }
+-    else if (getErr == ESP_ERR_NVS_NOT_FOUND)
+-    {
+-        Serial.printf("[NVS][%s] namespace=PRESENT namespace_error=ESP_OK(0); key=ABSENT key_size=0 key_error=%s(0x%X)\n",
+-                      checkpoint, esp_err_to_name(getErr), static_cast<unsigned int>(getErr));
+-    }
+-    else
+-    {
+-        Serial.printf("[NVS][%s] namespace=PRESENT namespace_error=ESP_OK(0); key=ERROR key_size=%u key_error=%s(0x%X)\n",
+-                      checkpoint, static_cast<unsigned int>(blobSize), esp_err_to_name(getErr),
+-                      static_cast<unsigned int>(getErr));
+-    }
+-    nvs_close(handle);
+-}
+-
+ #endif // PREFERENCES_UTILS_H

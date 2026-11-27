@@ -1,0 +1,732 @@
+diff --git a/README.md b/README.md
+index ae573c6..b189e33 100644
+--- a/README.md
++++ b/README.md
+@@ -149,7 +149,11 @@ A configuration is accepted as complete when ThingsBoard is configured (server,
+ | Portal field | Notes |
+ |---|---|
+ | WiFi Network Name (SSID) | Up to 31 characters |
+-| WiFi Password | Up to 63 characters |
++| WiFi Password | Up to 63 characters. For WPA2-Enterprise, the account password. |
++| Security | *WPA/WPA2 Personal* (default), *WPA2 Enterprise: PEAP / MSCHAPv2* or *WPA2 Enterprise: TTLS / MSCHAPv2*. Institutional networks such as eduroam usually require PEAP. |
++| Enterprise username | Account name, up to 64 characters (Enterprise only) |
++| Enterprise outer identity (optional) | Anonymous identity sent in clear, e.g. `anonymous@domain`. Empty = username. |
++| RADIUS server CA certificate (optional) | PEM certificate of the authority that signed the RADIUS server certificate (ask the network administrators). Without it, the server is not verified. Leave the field empty to keep the installed certificate; tick *Remove* to delete it. |
+ | Static IP Address (optional) | Leave empty for DHCP. A static address applies to **Wi-Fi only**. The firmware assumes a /24 subnet, gateway `x.x.x.1` and DNS servers 1.1.1.1 and 1.0.0.1. It also tries to detect an address conflict by ping, and may then choose another address in the subnet. |
+ 
+ Wi-Fi is used only for transmission and is switched off afterwards.
+@@ -202,6 +206,8 @@ These values apply when nothing is stored and are identical to `data/config.json
+ | `onboardingCompleted` | `false` | `loraAppKey` | empty |
+ | `wifiSSID` | empty | `loraAppPort` | `2` |
+ | `wifiPassword` | empty | `connectionPriority` | `true` (ETH → Wi-Fi → LoRa) |
++| `wifiAuthMode` | `psk` | `wifiEapUsername` | empty |
++| `wifiEapIdentity` | empty | | |
+ | `staticIP` | `0.0.0.0` (DHCP) | `bmeCalibrationMode` | `true` |
+ | `thingsBoardToken` | empty | `externalSensorsEnabled` | `false` |
+ | `thingsBoardServer` | empty | `firmwareTitle` | `SENNSE` (fixed by the firmware) |
+diff --git a/TECHNICAL_REFERENCE.md b/TECHNICAL_REFERENCE.md
+index 8740977..45e5166 100644
+--- a/TECHNICAL_REFERENCE.md
++++ b/TECHNICAL_REFERENCE.md
+@@ -416,8 +416,10 @@ The first transport that delivers the data ends the sequence. Each transport is
+ | Item | Ethernet | Wi-Fi |
+ |---|---|---|
+ | Addressing | DHCP only. The static-address code for Ethernet exists, but is not called. | DHCP, or `staticIP` with a /24 subnet, gateway `x.x.x.1`, DNS 1.1.1.1 / 1.0.0.1 |
++| Security | — | WPA/WPA2-Personal (`wifiAuthMode = psk`) or WPA2-Enterprise with EAP-PEAP or EAP-TTLS, MSCHAPv2 inner method (`peap`, `ttls`). For Enterprise, an optional CA certificate (`/wifi_ca.pem` on SPIFFS) validates the RADIUS server. EAP-TLS (client certificates) is not supported. |
+ | Conflict detection | — | Ping test of the requested address, with up to 50 alternatives. The test runs before the association, so its effectiveness has not been established. |
+-| Timeouts | 10 s for an IP address | 15 s association per attempt, 3 attempts |
++| Timeouts | 10 s for an IP address | 15 s association per attempt (25 s with WPA2-Enterprise), 3 attempts |
++| Diagnostics | — | Every station disconnection is logged on the console with its reason code, for example `201` (SSID not found, e.g. a 5 GHz-only network), `202`/`23` (authentication rejected), `15`/`204` (handshake timeout). |
+ | Host name | `SENNSE_CNR_TEST` | Framework default |
+ | Attributes sent on connection | `macAddress`, `connectionType`, `ipAddress`, `bmeCalibrationMode`, `connectionPriority`, `externalSensorsEnabled` | None. The Wi-Fi path connects the client directly. The `wifiRSSI` attribute in `connectToThingsBoard()` is therefore not sent. |
+ 
+@@ -604,7 +606,7 @@ python tools/sd/sd_report.py <folder> --not-sent      # also list the records th
+ |---:|---|---|---|---|---|---|
+ | 1 | `onboardingCompleted` | bool | `false` | Set by Save | — | Must be `true`, with a valid transport, for normal operation |
+ | 2 | `wifiSSID` | ≤ 31 chars | empty | Yes | — | |
+-| 3 | `wifiPassword` | ≤ 63 chars | empty | Yes | — | |
++| 3 | `wifiPassword` | ≤ 63 chars | empty | Yes | — | Shared password (Personal) or account password (Enterprise) |
+ | 4 | `staticIP` | IPv4 | `0.0.0.0` (DHCP) | Yes | `staticIP` | Wi-Fi only |
+ | 5 | `thingsBoardToken` | ≤ 31 chars | empty | Yes | — | MQTT device token |
+ | 6 | `thingsBoardServer` | ≤ 63 chars | empty | Yes | — | |
+@@ -624,6 +626,11 @@ python tools/sd/sd_report.py <folder> --not-sent      # also list the records th
+ | 20 | `firmwarePacketSize` | uint16 | `4096` | — | — | OTA chunk size in bytes |
+ | 21 | `baseIntervalSeconds` | uint32 | `30` | 15–3600 | 1–86400 | Deep-sleep time; 0 is treated as 30 |
+ | 22 | `dataSendEvery` | uint16 | `2` | 1–1000 | 1–1000 | Transmission every N acquisitions; 0 is treated as 1 |
++| 23 | `wifiAuthMode` | `psk`, `peap`, `ttls` | `psk` | Yes | — | Wi-Fi security. Unknown values are treated as `psk`. |
++| 24 | `wifiEapUsername` | ≤ 64 chars | empty | Yes | — | Enterprise account (inner identity). Required for `peap`/`ttls`. |
++| 25 | `wifiEapIdentity` | ≤ 64 chars | empty | Yes | — | Enterprise outer (anonymous) identity; empty = username |
++
++The optional RADIUS CA certificate is not part of `DeviceConfig`: it is stored as the PEM file `/wifi_ca.pem` on SPIFFS (at most 4096 bytes), set or removed from the portal or included in the SPIFFS image, and deleted by a factory reset.
+ 
+ **Ways to change the configuration**
+ 
+@@ -638,8 +645,8 @@ Portal and attribute values are range-checked as shown. The portal and `config.j
+ 
+ `loadConfig()` reads `/config.json` from SPIFFS first:
+ 
+-- The file is accepted if it is at most 2048 bytes, parses as JSON and contains `onboardingCompleted`. Missing keys take their defaults. An accepted file is used even if it is incomplete, for example the template. The NVS copy is then not consulted, and the portal opens.
+-- If the accepted configuration is complete, it is also copied to NVS (namespace `device_config`, key `config`, binary `DeviceConfig`, schema key `cfgSchema` = 4).
++- The file is accepted if it is at most 3072 bytes, parses as JSON and contains `onboardingCompleted`. Missing keys take their defaults. An accepted file is used even if it is incomplete, for example the template. The NVS copy is then not consulted, and the portal opens.
++- If the accepted configuration is complete, it is also copied to NVS (namespace `device_config`, key `config`, binary `DeviceConfig`, schema key `cfgSchema` = 5).
+ - If the file is missing or not accepted, the NVS copy is used, and SPIFFS is rewritten from it. If neither is usable, the defaults apply.
+ - `saveConfig()` writes both copies.
+ - At boot, SPIFFS is mounted with formatting on failure, so a corrupted or missing file system is recreated empty.
+@@ -648,8 +655,8 @@ The NVS copy is a binary image of the `DeviceConfig` structure. Any change to th
+ 
+ ### 8.3 Compatibility with earlier configurations
+ 
+-- **NVS.** Schema 1 (before external sensors; `hasTwoBME`), schema 2 (`e0Enabled`/`e1Enabled`) and schema 3 are migrated to schema 4 and saved. Other layouts are ignored, and the defaults apply.
+-- **SPIFFS.** Without `externalSensorsEnabled`, the value is derived from `e0Enabled`/`e1Enabled`, or else from `hasTwoBME`, and the file is rewritten.
++- **NVS.** Schema 1 (before external sensors; `hasTwoBME`), schema 2 (`e0Enabled`/`e1Enabled`) schema 3 and schema 4 (before WPA2-Enterprise; Wi-Fi mode set to `psk`) are migrated to schema 5 and saved. Other layouts are ignored, and the defaults apply.
++- **SPIFFS.** Without `wifiAuthMode`, Wi-Fi is WPA/WPA2-Personal. Without `externalSensorsEnabled`, the value is derived from `e0Enabled`/`e1Enabled`, or else from `hasTwoBME`, and the file is rewritten.
+ - **Firmware identity.** `firmwareTitle` and `firmwareVersion` are always taken from the firmware's built-in defaults, whatever earlier configurations contain.
+ 
+ ### 8.4 ThingsBoard attributes
+@@ -701,6 +708,12 @@ The following limitations are known and are retained in release 0.0.2. **The sec
+ 
+ All credentials are stored in plain text in NVS, as a binary structure, and in `/config.json` on SPIFFS. Flash encryption and secure boot are not enabled. Anyone with physical access to the serial port can read the flash. The firmware never prints credentials on the console, even with `SENNSE_DEBUG_LOGS`. Keep real values out of `data/config.json` in version control.
+ 
++### WPA2-Enterprise
++
++- **Server validation is optional.** Without `/wifi_ca.pem` the device does not verify the RADIUS server and sends the account credentials (protected only by the PEAP/TTLS tunnel) to any access point that advertises the SSID. Install the CA certificate of the institution's RADIUS server. Prefer a service account dedicated to the device over a personal account.
++- **Certificate dates before the first NTP sync.** While the system clock is not set (first start, or after a power loss), the validity period of the server certificate is not checked; the chain is. After the first NTP synchronization, the clock is kept across deep sleep and the dates are checked.
++- **Flash usage.** The EAP supplicant increases the application image by about 140 KB; with the default partition table the image uses about 99% of the 1.25 MB application slot. Further features, or an OTA image larger than the slot, require a larger application partition, which can only be installed by USB.
++
+ ### Hardware access
+ 
+ - **LAN8720A.** The firmware offers no API for direct PHY register access over MDIO. Diagnostics are limited to the link events, speed and duplex reported by the Arduino `ETH` class. Any direct register access would have to go through the ESP-IDF Ethernet driver; that has not been implemented or validated.
+diff --git a/data/config.json b/data/config.json
+index 8042a40..8c9b3c1 100644
+--- a/data/config.json
++++ b/data/config.json
+@@ -2,6 +2,9 @@
+   "onboardingCompleted": false,
+   "wifiSSID": "",
+   "wifiPassword": "",
++  "wifiAuthMode": "psk",
++  "wifiEapIdentity": "",
++  "wifiEapUsername": "",
+   "staticIP": "0.0.0.0",
+   "thingsBoardToken": "",
+   "thingsBoardServer": "",
+diff --git a/src/app/user_button.cpp b/src/app/user_button.cpp
+index e776f3c..604cbc2 100644
+--- a/src/app/user_button.cpp
++++ b/src/app/user_button.cpp
+@@ -172,6 +172,8 @@ void performFactoryReset()
+ 
+     if (SPIFFS.exists(SPIFFS_CONFIG_FILE))
+         SPIFFS.remove(SPIFFS_CONFIG_FILE);
++    if (SPIFFS.exists(SPIFFS_WIFI_CA_FILE))
++        SPIFFS.remove(SPIFFS_WIFI_CA_FILE);
+ 
+     SENNSE_DEBUG_PRINTLN("[RESET] Clearing BME688 calibration state");
+     prefs.begin("bsec", false);
+diff --git a/src/core/config.cpp b/src/core/config.cpp
+index 4cd726d..c3575ae 100644
+--- a/src/core/config.cpp
++++ b/src/core/config.cpp
+@@ -11,9 +11,10 @@ DeviceConfig deviceConfig;
+ 
+ const char *SPIFFS_CONFIG_FILE = "/config.json";
+ const char *CONFIG_NAMESPACE = "device_config";
++const char *SPIFFS_WIFI_CA_FILE = "/wifi_ca.pem";
+ bool configLoadedFromSPIFFS = false;
+ static constexpr const char *CONFIG_SCHEMA_KEY = "cfgSchema";
+-static constexpr uint8_t CONFIG_SCHEMA_VERSION = 4U;
++static constexpr uint8_t CONFIG_SCHEMA_VERSION = 5U;
+ static bool configNeedsExternalMigrationSave = false;
+ 
+ namespace
+@@ -100,6 +101,33 @@ struct DeviceConfigV3
+     uint16_t dataSendEvery;
+ };
+ 
++// Preferences layout of configuration schema 4 (before WPA2-Enterprise).
++struct DeviceConfigV4
++{
++    bool onboardingCompleted;
++    char wifiSSID[32];
++    char wifiPassword[64];
++    IPAddress staticIP;
++    char thingsBoardToken[32];
++    char thingsBoardServer[64];
++    uint16_t thingsBoardPort;
++    uint32_t maxMessageSize;
++    bool loraEnabled;
++    char loraDevEUI[17];
++    char loraAppEUI[17];
++    char loraAppKey[33];
++    uint8_t loraAppPort;
++    bool connectionPriority;
++    bool bmeCalibrationMode;
++    bool externalSensorsEnabled;
++    char firmwareTitle[32];
++    char firmwareVersion[16];
++    uint8_t firmwareFailureRetries;
++    uint16_t firmwarePacketSize;
++    uint32_t baseIntervalSeconds;
++    uint16_t dataSendEvery;
++};
++
+ template <typename OldConfig>
+ void copyCommonConfig(const OldConfig &old)
+ {
+@@ -124,6 +152,10 @@ void copyCommonConfig(const OldConfig &old)
+     deviceConfig.firmwarePacketSize = old.firmwarePacketSize;
+     deviceConfig.baseIntervalSeconds = old.baseIntervalSeconds;
+     deviceConfig.dataSendEvery = old.dataSendEvery;
++    // Layouts before schema 5 only supported WPA/WPA2-Personal.
++    deviceConfig.wifiAuthMode = WIFI_AUTH_MODE_PSK;
++    deviceConfig.wifiEapIdentity[0] = '\0';
++    deviceConfig.wifiEapUsername[0] = '\0';
+ }
+ 
+ bool isValidHexField(const char *value, size_t expectedLength)
+@@ -178,7 +210,12 @@ const DeviceConfig DEFAULT_CONFIG = {
+ 
+     // Timing defaults
+     30, // baseIntervalSeconds (30 seconds)
+-    2   // dataSendEvery (every 2 base intervals)
++    2,  // dataSendEvery (every 2 base intervals)
++
++    // WPA2-Enterprise defaults
++    WIFI_AUTH_MODE_PSK, // wifiAuthMode
++    "",                 // wifiEapIdentity
++    ""                  // wifiEapUsername
+ };
+ 
+ // Initialize SPIFFS filesystem
+@@ -210,7 +247,7 @@ bool loadConfigFromSPIFFS()
+     }
+ 
+     size_t size = configFile.size();
+-    if (size > 2048)
++    if (size > 3072)
+     {
+         SENNSE_DEBUG_PRINTLN("[CONFIG][ERROR] Config file too large");
+         configFile.close();
+@@ -218,7 +255,7 @@ bool loadConfigFromSPIFFS()
+     }
+ 
+     // Parse JSON (use DynamicJsonDocument for ArduinoJson v6)
+-    DynamicJsonDocument doc(1024);
++    DynamicJsonDocument doc(2048);
+     DeserializationError error = deserializeJson(doc, configFile);
+     configFile.close();
+ 
+@@ -241,6 +278,10 @@ bool loadConfigFromSPIFFS()
+     // WiFi Configuration
+     strlcpy(deviceConfig.wifiSSID, doc["wifiSSID"] | "", sizeof(deviceConfig.wifiSSID));
+     strlcpy(deviceConfig.wifiPassword, doc["wifiPassword"] | "", sizeof(deviceConfig.wifiPassword));
++    // Missing keys (configuration files written before schema 5) mean WPA-Personal.
++    deviceConfig.wifiAuthMode = wifiAuthModeFromString(doc["wifiAuthMode"] | "psk");
++    strlcpy(deviceConfig.wifiEapIdentity, doc["wifiEapIdentity"] | "", sizeof(deviceConfig.wifiEapIdentity));
++    strlcpy(deviceConfig.wifiEapUsername, doc["wifiEapUsername"] | "", sizeof(deviceConfig.wifiEapUsername));
+ 
+     // Static IP
+     const String defaultStaticIP = DEFAULT_CONFIG.staticIP.toString();
+@@ -302,7 +343,7 @@ bool loadConfigFromSPIFFS()
+ bool saveConfigToSPIFFS()
+ {
+     // Use DynamicJsonDocument for ArduinoJson v6
+-    DynamicJsonDocument doc(1024);
++    DynamicJsonDocument doc(2048);
+ 
+     // Populate JSON document
+     doc["onboardingCompleted"] = deviceConfig.onboardingCompleted;
+@@ -310,6 +351,9 @@ bool saveConfigToSPIFFS()
+     // WiFi Configuration
+     doc["wifiSSID"] = deviceConfig.wifiSSID;
+     doc["wifiPassword"] = deviceConfig.wifiPassword;
++    doc["wifiAuthMode"] = wifiAuthModeToString(deviceConfig.wifiAuthMode);
++    doc["wifiEapIdentity"] = deviceConfig.wifiEapIdentity;
++    doc["wifiEapUsername"] = deviceConfig.wifiEapUsername;
+     doc["staticIP"] = deviceConfig.staticIP.toString();
+ 
+     // ThingsBoard Configuration
+@@ -419,6 +463,24 @@ bool loadConfig()
+         return true;
+     }
+ 
++    if (configSchema == 4U && configSize == sizeof(DeviceConfigV4))
++    {
++        DeviceConfigV4 previous{};
++        const size_t bytesRead = prefs.getBytes("config", &previous, sizeof(previous));
++        prefs.end();
++        if (bytesRead != sizeof(previous))
++        {
++            SENNSE_DEBUG_PRINTLN("[CONFIG][ERROR] Failed to read schema 4 Preferences configuration");
++            deviceConfig = DEFAULT_CONFIG;
++            return false;
++        }
++        copyCommonConfig(previous);
++        deviceConfig.externalSensorsEnabled = previous.externalSensorsEnabled;
++        SENNSE_DEBUG_PRINTLN("[CONFIG] Migrated schema 4 configuration (Wi-Fi mode: WPA-Personal)");
++        saveConfig();
++        return true;
++    }
++
+     if (configSchema == 3U && configSize == sizeof(DeviceConfigV3))
+     {
+         DeviceConfigV3 previous{};
+@@ -538,6 +600,12 @@ void printConfig()
+     SENNSE_DEBUG_PRINTF("[CONFIG][INFO] Onboarding completed: %s\n", deviceConfig.onboardingCompleted ? "Yes" : "No");
+     SENNSE_DEBUG_PRINTF("[CONFIG][INFO] Wi-Fi network: %s\n", strlen(deviceConfig.wifiSSID) > 0 ? "configured" : "not configured");
+     SENNSE_DEBUG_PRINTF("[CONFIG][INFO] WiFi password: %s\n", strlen(deviceConfig.wifiPassword) > 0 ? "[Set]" : "[Not set]");
++    SENNSE_DEBUG_PRINTF("[CONFIG][INFO] Wi-Fi security: %s\n", wifiAuthModeToString(deviceConfig.wifiAuthMode));
++    if (isWifiEnterprise())
++    {
++        SENNSE_DEBUG_PRINTF("[CONFIG][INFO] EAP username: %s\n", strlen(deviceConfig.wifiEapUsername) > 0 ? "configured" : "not configured");
++        SENNSE_DEBUG_PRINTF("[CONFIG][INFO] EAP CA certificate: %s\n", SPIFFS.exists(SPIFFS_WIFI_CA_FILE) ? "installed (server validated)" : "not installed (server NOT validated)");
++    }
+     SENNSE_DEBUG_PRINTF("[CONFIG][INFO] Network addressing: %s\n", deviceConfig.staticIP != IPAddress(0, 0, 0, 0) ? "static" : "DHCP");
+     SENNSE_DEBUG_PRINTF("[CONFIG][INFO] ThingsBoard endpoint: %s\n", strlen(deviceConfig.thingsBoardServer) > 0 ? "configured" : "not configured");
+     SENNSE_DEBUG_PRINTF("[CONFIG][INFO] ThingsBoard token: %s\n", strlen(deviceConfig.thingsBoardToken) > 0 ? "[Set]" : "[Not set]");
+@@ -581,3 +649,97 @@ bool isConfigValid()
+ 
+     return thingsBoardConfigured || loraConfigured;
+ }
++
++// ---------------------------------------------------------------------------
++// Wi-Fi authentication helpers (WPA2-Enterprise support, schema 5)
++// ---------------------------------------------------------------------------
++
++bool isWifiEnterprise()
++{
++    return deviceConfig.wifiAuthMode == WIFI_AUTH_MODE_PEAP ||
++           deviceConfig.wifiAuthMode == WIFI_AUTH_MODE_TTLS;
++}
++
++const char *wifiAuthModeToString(uint8_t mode)
++{
++    switch (mode)
++    {
++    case WIFI_AUTH_MODE_PEAP: return "peap";
++    case WIFI_AUTH_MODE_TTLS: return "ttls";
++    default: return "psk";
++    }
++}
++
++uint8_t wifiAuthModeFromString(const char *value)
++{
++    if (value == nullptr)
++        return WIFI_AUTH_MODE_PSK;
++    if (strcasecmp(value, "peap") == 0)
++        return WIFI_AUTH_MODE_PEAP;
++    if (strcasecmp(value, "ttls") == 0)
++        return WIFI_AUTH_MODE_TTLS;
++    return WIFI_AUTH_MODE_PSK;
++}
++
++// Returns the stored CA certificate, or an empty string when none is
++// installed or the file is not a plausible PEM certificate.
++String loadWifiCaCert()
++{
++    if (!SPIFFS.exists(SPIFFS_WIFI_CA_FILE))
++        return String();
++
++    File file = SPIFFS.open(SPIFFS_WIFI_CA_FILE, "r");
++    if (!file)
++        return String();
++    if (file.size() == 0 || file.size() > WIFI_CA_MAX_BYTES)
++    {
++        SENNSE_DEBUG_PRINTLN("[CONFIG][ERROR] Wi-Fi CA certificate file has an invalid size; ignored");
++        file.close();
++        return String();
++    }
++    String pem = file.readString();
++    file.close();
++    if (pem.indexOf("-----BEGIN CERTIFICATE-----") < 0)
++    {
++        SENNSE_DEBUG_PRINTLN("[CONFIG][ERROR] Wi-Fi CA certificate is not PEM; ignored");
++        return String();
++    }
++    return pem;
++}
++
++bool saveWifiCaCert(const String &pem)
++{
++    if (pem.length() == 0 || pem.length() > WIFI_CA_MAX_BYTES ||
++        pem.indexOf("-----BEGIN CERTIFICATE-----") < 0 ||
++        pem.indexOf("-----END CERTIFICATE-----") < 0)
++    {
++        SENNSE_DEBUG_PRINTLN("[CONFIG][ERROR] Rejected Wi-Fi CA certificate (not a PEM certificate or too large)");
++        return false;
++    }
++    File file = SPIFFS.open(SPIFFS_WIFI_CA_FILE, "w");
++    if (!file)
++    {
++        SENNSE_DEBUG_PRINTLN("[CONFIG][ERROR] Failed to create Wi-Fi CA certificate file");
++        return false;
++    }
++    const size_t written = file.print(pem);
++    file.close();
++    if (written != pem.length())
++    {
++        SPIFFS.remove(SPIFFS_WIFI_CA_FILE);
++        SENNSE_DEBUG_PRINTLN("[CONFIG][ERROR] Failed to write Wi-Fi CA certificate");
++        return false;
++    }
++    SENNSE_DEBUG_PRINTLN("[CONFIG][OK] Wi-Fi CA certificate saved");
++    return true;
++}
++
++bool removeWifiCaCert()
++{
++    if (!SPIFFS.exists(SPIFFS_WIFI_CA_FILE))
++        return true;
++    const bool removed = SPIFFS.remove(SPIFFS_WIFI_CA_FILE);
++    SENNSE_DEBUG_PRINTLN(removed ? "[CONFIG][OK] Wi-Fi CA certificate removed"
++                                 : "[CONFIG][ERROR] Failed to remove Wi-Fi CA certificate");
++    return removed;
++}
+diff --git a/src/core/network.cpp b/src/core/network.cpp
+index 9b36ef6..4d7ac94 100644
+--- a/src/core/network.cpp
++++ b/src/core/network.cpp
+@@ -2,6 +2,7 @@
+ #include "phase_timing.h"
+ 
+ #include <WiFi.h>
++#include <esp_wpa2.h>
+ #include <ESP32Ping.h>
+ #include "pins.h"
+ #include "data_buffer.h"
+@@ -33,6 +34,137 @@ bool wifi_connected = false;
+ // True while Wi-Fi is up for a scheduled transmission.
+ bool wifiConnectedForTransmission = false;
+ 
++// The supplicant keeps a pointer to the CA buffer (it does not copy it), so the
++// certificate must stay allocated for as long as the station may (re)connect.
++String wifiCaPem;
++
++// Reason code of the last station disconnection (0 = none since boot).
++volatile uint8_t lastWiFiDisconnectReason = 0;
++
++// Logs why the station left or failed to join the network (Wi-Fi diagnostics).
++void logWiFiDisconnectReason(arduino_event_id_t, arduino_event_info_t info)
++{
++    const uint8_t reason = info.wifi_sta_disconnected.reason;
++    lastWiFiDisconnectReason = reason;
++    // Useful codes: 201 NO_AP_FOUND (SSID not visible, e.g. 5 GHz only),
++    // 202 AUTH_FAIL and 23 802_1X_AUTH_FAILED (EAP credentials or method rejected),
++    // 15/204 handshake timeout (wrong password or RADIUS not answering).
++    Serial.printf("[WIFI] Disconnected, reason %u (%s)\n", reason,
++                  WiFi.disconnectReasonName(static_cast<wifi_err_reason_t>(reason)));
++}
++
++// Starts the station association with the configured security mode.
++// WIFI_STA mode must already be set. Returns false only on a local
++// configuration error; the association result is polled by the caller.
++bool beginWiFiStation()
++{
++    static bool reasonLoggerRegistered = false;
++    if (!reasonLoggerRegistered)
++    {
++        WiFi.onEvent(logWiFiDisconnectReason, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
++        reasonLoggerRegistered = true;
++    }
++
++    if (!isWifiEnterprise())
++    {
++        // Clear any enterprise state left in the driver by a previous attempt.
++        esp_wifi_sta_wpa2_ent_disable();
++        WiFi.begin(deviceConfig.wifiSSID, deviceConfig.wifiPassword);
++        return true;
++    }
++
++    const char *username = deviceConfig.wifiEapUsername;
++    const char *identity = strlen(deviceConfig.wifiEapIdentity) > 0 ? deviceConfig.wifiEapIdentity : username;
++    if (strlen(deviceConfig.wifiSSID) == 0 || strlen(username) == 0 || strlen(deviceConfig.wifiPassword) == 0)
++    {
++        Serial.println("[WIFI] ERROR: WPA2-Enterprise requires SSID, username and password");
++        return false;
++    }
++
++    // Server validation. The Arduino helper passes strlen() as the CA length,
++    // which omits the NUL terminator that mbedTLS needs to recognise PEM input,
++    // so the certificate is installed here with the terminator included.
++    wifiCaPem = loadWifiCaCert();
++    if (wifiCaPem.length() > 0)
++    {
++        esp_wifi_sta_wpa2_ent_set_ca_cert(reinterpret_cast<const unsigned char *>(wifiCaPem.c_str()),
++                                          static_cast<int>(wifiCaPem.length() + 1));
++        // Before the first NTP sync the RTC clock is not valid (1970), which
++        // would make every certificate look "not yet valid". Skip only the
++        // validity-period check in that case; the chain is still verified.
++        const bool clockValid = time(nullptr) > 1700000000; // after Nov 2023
++        esp_wifi_sta_wpa2_ent_set_disable_time_check(!clockValid);
++        Serial.printf("[WIFI] EAP server certificate validation: ON%s\n",
++                      clockValid ? "" : " (validity dates not checked: clock not synced)");
++    }
++    else
++    {
++        Serial.println("[WIFI] WARNING: no CA certificate installed; the EAP server is NOT validated");
++    }
++
++    const wpa2_auth_method_t method =
++        (deviceConfig.wifiAuthMode == WIFI_AUTH_MODE_TTLS) ? WPA2_AUTH_TTLS : WPA2_AUTH_PEAP;
++    if (method == WPA2_AUTH_TTLS)
++        esp_wifi_sta_wpa2_ent_set_ttls_phase2_method(ESP_EAP_TTLS_PHASE2_MSCHAPV2);
++
++    Serial.printf("[WIFI] WPA2-Enterprise (%s)\n", method == WPA2_AUTH_TTLS ? "EAP-TTLS" : "EAP-PEAP");
++    // ca_pem is passed as nullptr: the certificate (if any) was installed above.
++    WiFi.begin(deviceConfig.wifiSSID, method, identity, username, deviceConfig.wifiPassword);
++    return true;
++}
++
++const char *authModeName(wifi_auth_mode_t mode)
++{
++    switch (mode)
++    {
++    case WIFI_AUTH_OPEN: return "OPEN";
++    case WIFI_AUTH_WEP: return "WEP";
++    case WIFI_AUTH_WPA_PSK: return "WPA-PSK";
++    case WIFI_AUTH_WPA2_PSK: return "WPA2-PSK";
++    case WIFI_AUTH_WPA_WPA2_PSK: return "WPA/WPA2-PSK";
++    case WIFI_AUTH_WPA2_ENTERPRISE: return "WPA2-ENTERPRISE";
++    case WIFI_AUTH_WPA3_PSK: return "WPA3-PSK";
++    case WIFI_AUTH_WPA2_WPA3_PSK: return "WPA2/WPA3-PSK";
++    default: return "OTHER";
++    }
++}
++
++// Diagnostic run once per boot when the configured SSID was not found:
++// lists the 2.4 GHz networks the radio actually receives, and says whether
++// the configured SSID is among them (the ESP32 cannot receive 5 GHz).
++void scanAfterNoApFound()
++{
++    static bool scanned = false;
++    if (scanned)
++        return;
++    scanned = true;
++
++    WiFi.disconnect();
++    delay(100);
++    Serial.println("[WIFI] SSID not found: scanning visible 2.4 GHz networks...");
++    const int count = WiFi.scanNetworks(false, true); // include hidden networks
++    if (count <= 0)
++    {
++        Serial.printf("[WIFI] Scan result: %d networks\n", count);
++        return;
++    }
++    bool configuredSeen = false;
++    const int shown = count < 20 ? count : 20;
++    for (int i = 0; i < shown; ++i)
++    {
++        const bool match = WiFi.SSID(i) == String(deviceConfig.wifiSSID);
++        configuredSeen = configuredSeen || match;
++        Serial.printf("[WIFI]  %c ch %2ld  %4ld dBm  %-16s  %s\n", match ? '*' : ' ',
++                      static_cast<long>(WiFi.channel(i)), static_cast<long>(WiFi.RSSI(i)),
++                      authModeName(WiFi.encryptionType(i)),
++                      WiFi.SSID(i).length() > 0 ? WiFi.SSID(i).c_str() : "(hidden)");
++    }
++    Serial.printf("[WIFI] Configured SSID (%u chars) %s in the scan (%d networks)\n",
++                  static_cast<unsigned>(strlen(deviceConfig.wifiSSID)),
++                  configuredSeen ? "IS visible" : "is NOT visible", count);
++    WiFi.scanDelete();
++}
++
+ bool isHostAlive(const IPAddress &ip, uint16_t timeoutMs = 100)
+ {
+     (void)timeoutMs; // Not supported by ESP32Ping; the library default is used.
+@@ -112,9 +244,12 @@ bool applyStaticIPWithAutoIncrementWiFi()
+         return false;
+     }
+ 
+-    WiFi.begin(deviceConfig.wifiSSID, deviceConfig.wifiPassword);
++    if (!beginWiFiStation())
++        return false;
+     const unsigned long start = millis();
+-    while (WiFi.status() != WL_CONNECTED && millis() - start < 8000)
++    // EAP adds a TLS handshake with the RADIUS server: allow more time.
++    const unsigned long associateTimeoutMs = isWifiEnterprise() ? 15000UL : 8000UL;
++    while (WiFi.status() != WL_CONNECTED && millis() - start < associateTimeoutMs)
+     {
+         delay(200);
+         SENNSE_DEBUG_PRINT(".");
+@@ -334,11 +469,17 @@ bool connectWiFiForTransmission()
+         const bool ok = applyStaticIPWithAutoIncrementWiFi();
+         wifi_connected = ok && (WiFi.status() == WL_CONNECTED);
+     }
+-    else
+-        WiFi.begin(deviceConfig.wifiSSID, deviceConfig.wifiPassword);
++    else if (!beginWiFiStation())
++    {
++        PHASE_END(WiFiAssociate);
++        Serial.println("[WIFI] Connection: FAILED");
++        return false;
++    }
+ 
+     const unsigned long wifiStartTime = millis();
+-    while (!wifi_connected && (millis() - wifiStartTime < 15000))
++    // EAP adds a TLS handshake with the RADIUS server: allow more time.
++    const unsigned long associateTimeoutMs = isWifiEnterprise() ? 25000UL : 15000UL;
++    while (!wifi_connected && (millis() - wifiStartTime < associateTimeoutMs))
+     {
+         delay(500);
+         SENNSE_DEBUG_PRINT(".");
+@@ -387,6 +528,8 @@ bool connectWiFiForTransmission()
+     }
+ 
+     Serial.println("[WIFI] Connection: FAILED");
++    if (lastWiFiDisconnectReason == WIFI_REASON_NO_AP_FOUND)
++        scanAfterNoApFound();
+     wifiConnectedForTransmission = false;
+     return false;
+ }
+diff --git a/src/core/onboarding.cpp b/src/core/onboarding.cpp
+index 90c81d0..34608e2 100644
+--- a/src/core/onboarding.cpp
++++ b/src/core/onboarding.cpp
+@@ -6,6 +6,7 @@
+ #include "config.h"
+ #include "network.h"
+ #include "preferences_utils.h"
++#include <SPIFFS.h>
+ 
+ namespace
+ {
+@@ -37,6 +38,33 @@ static String generateLoginPage(bool isOperational);
+ static String generateConfigPage(bool isOperational);
+ static String generateSuccessPage(bool isOperational);
+ 
++// Escapes a value for use inside an HTML attribute.
++static String htmlEscape(const char *value)
++{
++    String out;
++    for (const char *p = value; p && *p; ++p)
++    {
++        switch (*p)
++        {
++        case '&': out += "&amp;"; break;
++        case '<': out += "&lt;"; break;
++        case '>': out += "&gt;"; break;
++        case '"': out += "&quot;"; break;
++        case '\'': out += "&#39;"; break;
++        default: out += *p; break;
++        }
++    }
++    return out;
++}
++
++static void copyArg(const char *name, char *dest, size_t destSize)
++{
++    if (!webServer.hasArg(name))
++        return;
++    strncpy(dest, webServer.arg(name).c_str(), destSize - 1);
++    dest[destSize - 1] = '\0';
++}
++
+ bool onboardingIsActive()
+ {
+     return onboardingActive;
+@@ -259,6 +287,26 @@ static void handleSave()
+         strncpy(deviceConfig.wifiPassword, webServer.arg("wifi_password").c_str(), sizeof(deviceConfig.wifiPassword) - 1);
+         deviceConfig.wifiPassword[sizeof(deviceConfig.wifiPassword) - 1] = '\0';
+     }
++    // WPA2-Enterprise settings
++    if (webServer.hasArg("wifi_auth_mode"))
++    {
++        deviceConfig.wifiAuthMode = wifiAuthModeFromString(webServer.arg("wifi_auth_mode").c_str());
++        Serial.printf("[ONBOARDING] Wi-Fi security: %s\n", wifiAuthModeToString(deviceConfig.wifiAuthMode));
++    }
++    copyArg("wifi_eap_username", deviceConfig.wifiEapUsername, sizeof(deviceConfig.wifiEapUsername));
++    copyArg("wifi_eap_identity", deviceConfig.wifiEapIdentity, sizeof(deviceConfig.wifiEapIdentity));
++    if (webServer.hasArg("wifi_ca_remove"))
++    {
++        removeWifiCaCert();
++    }
++    else if (webServer.hasArg("wifi_ca_pem"))
++    {
++        String pem = webServer.arg("wifi_ca_pem");
++        pem.trim();
++        if (pem.length() > 0)
++            saveWifiCaCert(pem + "\n");
++    }
++
+     if (webServer.hasArg("static_ip"))
+     {
+         String staticIPStr = webServer.arg("static_ip");
+@@ -553,12 +601,30 @@ static String generateConfigPage(bool isOperational)
+                       "<label for=\"wifi_ssid\">WiFi Network Name (SSID) ") +
+                   String(!isOperational ? "*" : "") + String("</label>"
+                                                              "<input type=\"text\" id=\"wifi_ssid\" name=\"wifi_ssid\" ") +
+-                  String(!isOperational ? "required" : "") + String(" placeholder=\"Enter WiFi network name\" value=\"") + String(deviceConfig.wifiSSID) + String("\">"
++                  String(!isOperational ? "required" : "") + String(" placeholder=\"Enter WiFi network name\" value=\"") + htmlEscape(deviceConfig.wifiSSID) + String("\">"
+                                                                                                                                                                   "<label for=\"wifi_password\">WiFi Password ") +
+                   String(!isOperational ? "*" : "") + String("</label>"
+                                                              "<input type=\"password\" id=\"wifi_password\" name=\"wifi_password\" ") +
+-                  String(!isOperational ? "required" : "") + String(" placeholder=\"Enter WiFi password\" value=\"") + String(deviceConfig.wifiPassword) + String("\">"
+-                                                                                                                                                                  "<label for=\"static_ip\">Static IP Address (optional)</label>"
++                  String(!isOperational ? "required" : "") + String(" placeholder=\"Enter WiFi password\" value=\"") + htmlEscape(deviceConfig.wifiPassword) + String("\">"
++                                                                                                                                                                  "<label for=\"wifi_auth_mode\">Security</label>"
++                      "<select id=\"wifi_auth_mode\" name=\"wifi_auth_mode\">") +
++                  String("<option value=\"psk\" ") + String(deviceConfig.wifiAuthMode == WIFI_AUTH_MODE_PSK ? "selected" : "") + String(">WPA/WPA2 Personal (shared password)</option>") +
++                  String("<option value=\"peap\" ") + String(deviceConfig.wifiAuthMode == WIFI_AUTH_MODE_PEAP ? "selected" : "") + String(">WPA2 Enterprise: PEAP / MSCHAPv2</option>") +
++                  String("<option value=\"ttls\" ") + String(deviceConfig.wifiAuthMode == WIFI_AUTH_MODE_TTLS ? "selected" : "") + String(">WPA2 Enterprise: TTLS / MSCHAPv2</option>") +
++                  String("</select>"
++                      "<small>For Enterprise networks the password above is the account password.</small><br><br>"
++                      "<label for=\"wifi_eap_username\">Enterprise username</label>"
++                      "<input type=\"text\" id=\"wifi_eap_username\" name=\"wifi_eap_username\" maxlength=\"64\" autocomplete=\"off\" placeholder=\"user@domain (Enterprise only)\" value=\"") +
++                  htmlEscape(deviceConfig.wifiEapUsername) + String("\">"
++                      "<label for=\"wifi_eap_identity\">Enterprise outer identity (optional)</label>"
++                      "<input type=\"text\" id=\"wifi_eap_identity\" name=\"wifi_eap_identity\" maxlength=\"64\" autocomplete=\"off\" placeholder=\"anonymous@domain - empty = username\" value=\"") +
++                  htmlEscape(deviceConfig.wifiEapIdentity) + String("\">"
++                      "<label for=\"wifi_ca_pem\">RADIUS server CA certificate (PEM, optional): ") +
++                  String(SPIFFS.exists(SPIFFS_WIFI_CA_FILE) ? "installed" : "not installed") + String("</label>"
++                      "<textarea id=\"wifi_ca_pem\" name=\"wifi_ca_pem\" rows=\"4\" style=\"width:100%;font-family:monospace;font-size:11px;box-sizing:border-box\" placeholder=\"-----BEGIN CERTIFICATE----- ... (leave empty to keep the current one)\"></textarea>"
++                      "<label><input type=\"checkbox\" name=\"wifi_ca_remove\"> Remove installed CA certificate</label>"
++                      "<small>Without a CA certificate the device cannot verify the network's authentication server.</small><br><br>"
++                      "<label for=\"static_ip\">Static IP Address (optional)</label>"
+                                                                                                                                                                   "<input type=\"text\" id=\"static_ip\" name=\"static_ip\" placeholder=\"192.168.1.100 - leave empty for DHCP\" value=\"") +
+                   deviceConfig.staticIP.toString() + String("\">"
+                                                             "<small>Format: xxx.xxx.xxx.xxx (e.g., 192.168.1.100). Leave empty to use DHCP.</small>"
+diff --git a/src/include/config.h b/src/include/config.h
+index c438c29..4b104b9 100644
+--- a/src/include/config.h
++++ b/src/include/config.h
+@@ -4,6 +4,14 @@
+ #include <Arduino.h>
+ #include <stdint.h>
+ 
++// Wi-Fi station authentication modes (DeviceConfig::wifiAuthMode).
++enum WifiAuthMode : uint8_t
++{
++    WIFI_AUTH_MODE_PSK = 0,  // WPA/WPA2/WPA3-Personal: SSID + shared password
++    WIFI_AUTH_MODE_PEAP = 1, // WPA2-Enterprise, EAP-PEAP (MSCHAPv2 inner method)
++    WIFI_AUTH_MODE_TTLS = 2  // WPA2-Enterprise, EAP-TTLS (MSCHAPv2 inner method)
++};
++
+ // Configuration structure
+ struct DeviceConfig
+ {
+@@ -40,8 +48,26 @@ struct DeviceConfig
+     // Timing Configuration
+     uint32_t baseIntervalSeconds; // Base sample/log interval (seconds); radio cadence is a multiple of this
+     uint16_t dataSendEvery;       // Send data every N base intervals (applies to TB over ETH/WiFi and LoRa)
++
++    // WPA2-Enterprise (schema 5). For WIFI_AUTH_MODE_PEAP/TTLS, wifiPassword
++    // holds the account password. An empty identity falls back to the username.
++    uint8_t wifiAuthMode;      // WifiAuthMode
++    char wifiEapIdentity[65];  // Outer (anonymous) identity, max 64 chars
++    char wifiEapUsername[65];  // Inner identity (account username), max 64 chars
+ };
+ 
++// Optional CA certificate (PEM) used to validate the RADIUS server in
++// WPA2-Enterprise mode. Stored as a separate SPIFFS file.
++extern const char *SPIFFS_WIFI_CA_FILE;
++static constexpr size_t WIFI_CA_MAX_BYTES = 4096;
++
++bool isWifiEnterprise();
++const char *wifiAuthModeToString(uint8_t mode);
++uint8_t wifiAuthModeFromString(const char *value);
++String loadWifiCaCert();
++bool saveWifiCaCert(const String &pem);
++bool removeWifiCaCert();
++
+ // Global configuration instance
+ extern DeviceConfig deviceConfig;
+ 

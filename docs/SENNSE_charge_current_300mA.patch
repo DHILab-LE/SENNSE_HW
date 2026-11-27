@@ -1,0 +1,14 @@
+--- a/src/core/sensors.cpp
++++ b/src/core/sensors.cpp
+@@ -877,7 +877,10 @@
+         sensorsInitializationOk = false;
+         Serial.println("[POWER] Fuel gauge: FAILED");
+     }
+-    if (!charger.begin(4200U, 100U))
++    // 4.20 V, 300 mA fast charge: about 0.1C for a 2900 mAh 18650 cell
++    // (MOTOMA LCR18650). 100 mA could not keep up with the board's load.
++    // The BQ25186 input limit (500 mA, chip default) is shared with the load.
++    if (!charger.begin(4200U, 300U))
+     {
+         sensorsInitializationOk = false;
+         Serial.println("[POWER] Charger: FAILED");
