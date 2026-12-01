@@ -1,4 +1,4 @@
-# SENNSE firmware 0.0.2
+# SENNSE firmware
 
 SENNSE is a battery-capable environmental monitoring node built on an ESP32-WROOM-32E mainboard. It wakes from deep sleep at a fixed interval, measures temperature, relative humidity, pressure, CO2-equivalent and illuminance, records every measurement on a microSD card and delivers the data to a ThingsBoard server over Ethernet or Wi-Fi, or through a LoRaWAN network.
 
@@ -6,7 +6,7 @@ The printed circuit boards of the second generation of SENNSE were designed in c
 
 This README covers building, flashing, configuring and operating the firmware. For the firmware's internals (architecture, driver APIs, data formats, configuration details and known limitations), see [TECHNICAL_REFERENCE.md](TECHNICAL_REFERENCE.md). For the reproducible build environment, see [docs/build/](docs/build/BUILD.md).
 
-> **Validation status.** The build of this release has been verified (see [docs/build/BUILD-VERIFICATION.md](docs/build/BUILD-VERIFICATION.md)). The operating procedures in this README describe the behavior implemented in the source code. Unless stated otherwise, they have not been validated on the board as part of this release.
+> **Validation status.** The operating procedures in this README describe the behavior implemented in the source code. Release 0.0.18 runs on the installed nodes; functions not yet tested on a board are marked in [CHANGELOG.md](CHANGELOG.md). The build verification in [docs/build/BUILD-VERIFICATION.md](docs/build/BUILD-VERIFICATION.md) refers to release 0.0.2.
 
 ## Features
 
@@ -31,6 +31,7 @@ This README covers building, flashing, configuring and operating the firmware. F
 
 - One acquisition per wake-up, followed by deep sleep. Every peripheral is powered only while it is in use.
 - Every acquisition is appended to monthly CSV files on the microSD card, with a delivery log. The history can be turned off in the setup portal or with the `sdLogEnabled` shared attribute (since 0.0.18).
+- Battery presence detection: without a cell, `batteryPresent` is false and the battery voltage, charge and rate are sent as 0 (since 0.0.17).
 - A persistent transmission queue in NVS holds up to five valid samples (FIFO).
 - Transmission at a configurable multiple of the acquisition interval. Ethernet is always tried first, then Wi-Fi and LoRaWAN in a configurable order.
 - ThingsBoard over MQTT: telemetry, device attributes, shared-attribute configuration and over-the-air (OTA) firmware updates.
@@ -84,7 +85,7 @@ To reproduce the exact verified environment (Python 3.11.7, PlatformIO Core 6.2.
 pio run -e esp32_wroom
 ```
 
-The output is in `.pio/build/esp32_wroom/`. Version 0.0.8 uses about 1,333,300 bytes of flash (67.8 % of a 1920 KB OTA slot).
+The output is in `.pio/build/esp32_wroom/`. The 0.0.18 image is 1,346,944 bytes (68.5 % of a 1920 KB OTA slot).
 
 ## Flashing the firmware
 
@@ -223,7 +224,7 @@ These values apply when nothing is stored and are identical to `data/config.json
 | `staticIP` | `0.0.0.0` (DHCP) | `bmeCalibrationMode` | `true` |
 | `thingsBoardToken` | empty | `externalSensorsEnabled` | `false` |
 | `thingsBoardServer` | empty | `firmwareTitle` | `SENNSE` (fixed by the firmware) |
-| `thingsBoardPort` | `1884` | `firmwareVersion` | `0.0.2` (fixed by the firmware) |
+| `thingsBoardPort` | `1884` | `firmwareVersion` | `0.0.18` (fixed by the firmware) |
 | `maxMessageSize` | `1024` | `firmwareFailureRetries` | `12` |
 | `loraEnabled` | `false` | `firmwarePacketSize` | `4096` |
 | `loraDevEUI` | empty | `baseIntervalSeconds` | `300` (fixed) |
