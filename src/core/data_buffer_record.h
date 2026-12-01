@@ -14,14 +14,21 @@
 namespace DataBufferRecord
 {
 /**
- * Record schema written by this firmware.
- * Schema 3 adds the brightness and microSD-statistics validity flags.
- * Schema 4 adds the record sequence number.
- * Older readable records are converted when read: schema 2 brightness is
+ * Queue schema written by this firmware (NVS key "schema").
+ * Schemas 2-4 are JSON text records in keys "d0".."d4":
+ *   schema 3 adds the brightness and microSD-statistics validity flags,
+ *   schema 4 adds the record sequence number.
+ * Schema 5 (28/11/2026) stores binary records (BINARY_RECORD_SIZE bytes, CRC32)
+ * in keys "b0".."b4": about 160 bytes instead of about 1 KB of JSON, so a
+ * sample costs a few NVS entries instead of dozens. JSON records of a queue
+ * written by older firmware are still read, and replaced slot by slot.
+ * Older JSON records are converted when read: schema 2 brightness is
  * recomputed from the per-channel values and its microSD statistics are
  * marked invalid; schemas 2 and 3 have sequence 0 (unknown).
  */
-constexpr uint8_t SCHEMA_VERSION = 4U;
+constexpr uint8_t SCHEMA_VERSION = 5U;
+constexpr uint8_t BINARY_SCHEMA_VERSION = 5U;
+constexpr uint8_t JSON_SCHEMA_VERSION = 4U; // newest JSON record schema (legacy)
 constexpr uint8_t OLDEST_READABLE_SCHEMA = 2U;
 constexpr size_t JSON_DOCUMENT_CAPACITY = JSON_OBJECT_SIZE(11) + JSON_OBJECT_SIZE(7) +
                                          3U * JSON_OBJECT_SIZE(12) + JSON_OBJECT_SIZE(7) +
@@ -31,6 +38,11 @@ constexpr size_t JSON_TEXT_CAPACITY = 1728U;
 inline bool isReadableSchema(uint8_t version)
 {
     return version >= OLDEST_READABLE_SCHEMA && version <= SCHEMA_VERSION;
+}
+
+inline bool isReadableJsonSchema(uint8_t version)
+{
+    return version >= OLDEST_READABLE_SCHEMA && version <= JSON_SCHEMA_VERSION;
 }
 
 enum class SchemaAction : uint8_t
@@ -137,8 +149,9 @@ inline bool readChannel(JsonObjectConst object, SensorChannelData &channel)
     return true;
 }
 
-inline bool serialize(const Data &data, char *output, size_t outputCapacity,
-                      size_t &written)
+/** @brief Legacy JSON record (schema 4); the firmware no longer writes it, kept for tests. */
+inline bool serializeJsonV4(const Data &data, char *output, size_t outputCapacity,
+                            size_t &written)
 {
     written = 0U;
     if (output == nullptr || outputCapacity == 0U)
@@ -149,7 +162,7 @@ inline bool serialize(const Data &data, char *output, size_t outputCapacity,
     char batteryNumbers[3][24] = {};
     char sdNumbers[3][32] = {};
     StaticJsonDocument<JSON_DOCUMENT_CAPACITY> document;
-    document["schema"] = SCHEMA_VERSION;
+    document["schema"] = JSON_SCHEMA_VERSION;
     document["sequence"] = data.sequence;
     document["timestampMs"] = data.timestampMs;
     document["timestampValid"] = data.timestampValid;
@@ -278,7 +291,7 @@ inline bool deserialize(const char *input, size_t inputLength, Data &data,
 
     uint8_t version = 0U;
     if (!readField(document.as<JsonObjectConst>(), "schema", version) ||
-        !isReadableSchema(version))
+        !isReadableJsonSchema(version))
         return fail("SCHEMA_MISMATCH");
 
     Data decoded{};
@@ -350,6 +363,204 @@ inline bool deserialize(const char *input, size_t inputLength, Data &data,
                                        : NAN;
     // Schemas 2-4 do not encode acquisition validity; retain their values without inferring it.
 
+    data = decoded;
+    if (reason != nullptr)
+        *reason = "OK";
+    return true;
+}
+// ---------------------------------------------------------------------------
+// Binary record (schema 5). Little-endian, fields copied one by one (no struct
+// padding), CRC32 (IEEE 802.3) over everything before the CRC. Floats and
+// doubles are stored as their IEEE bits, so NaN and infinities survive.
+// Layout: version u8 | flags u16 | chargerState u8 | sequence u32 |
+// timestampMs u64 | 6 aggregated floats | 3 x (channel flags u8 + 6 floats) |
+// 3 battery floats | 3 microSD doubles | CRC32 u32.
+// ---------------------------------------------------------------------------
+constexpr size_t BINARY_CHANNEL_SIZE = 1U + 6U * sizeof(float);
+constexpr size_t BINARY_RECORD_SIZE = 1U + 2U + 1U + 4U + 8U + 6U * sizeof(float) +
+                                      3U * BINARY_CHANNEL_SIZE + 3U * sizeof(float) +
+                                      3U * sizeof(double) + 4U;
+
+inline uint32_t crc32(const uint8_t *data, size_t length)
+{
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0; i < length; ++i)
+    {
+        crc ^= data[i];
+        for (uint8_t bit = 0; bit < 8U; ++bit)
+            crc = (crc >> 1) ^ (0xEDB88320U & (0U - (crc & 1U)));
+    }
+    return ~crc;
+}
+
+class BinaryWriter
+{
+public:
+    explicit BinaryWriter(uint8_t *buffer) : buffer_(buffer) {}
+    template <typename T> void put(T value)
+    {
+        uint8_t bytes[sizeof(T)];
+        memcpy(bytes, &value, sizeof(T));
+        for (size_t i = 0; i < sizeof(T); ++i) // ESP32 and the test host are little-endian
+            buffer_[offset_ + i] = bytes[i];
+        offset_ += sizeof(T);
+    }
+    size_t size() const { return offset_; }
+
+private:
+    uint8_t *buffer_;
+    size_t offset_ = 0U;
+};
+
+class BinaryReader
+{
+public:
+    explicit BinaryReader(const uint8_t *buffer) : buffer_(buffer) {}
+    template <typename T> T get()
+    {
+        T value;
+        memcpy(&value, buffer_ + offset_, sizeof(T));
+        offset_ += sizeof(T);
+        return value;
+    }
+
+private:
+    const uint8_t *buffer_;
+    size_t offset_ = 0U;
+};
+
+enum RecordFlag : uint16_t
+{
+    FLAG_TIMESTAMP_VALID = 1U << 0,
+    FLAG_ENVIRONMENTAL_VALID = 1U << 1,
+    FLAG_BRIGHTNESS_VALID = 1U << 2,
+    FLAG_FUEL_GAUGE_VALID = 1U << 3,
+    FLAG_BATTERY_PRESENT = 1U << 4,
+    FLAG_BATTERY_SOC_VALID = 1U << 5,
+    FLAG_CHARGER_VALID = 1U << 6,
+    FLAG_EXTERNAL_POWER = 1U << 7,
+    FLAG_CHARGER_FAULT = 1U << 8,
+    FLAG_SD_STATS_VALID = 1U << 9
+};
+
+inline void putChannel(BinaryWriter &writer, const SensorChannelData &channel)
+{
+    const uint8_t flags = static_cast<uint8_t>(
+        (channel.configured ? 1U : 0U) | (channel.present ? 2U : 0U) |
+        (channel.bmeAvailable ? 4U : 0U) | (channel.bmeValid ? 8U : 0U) |
+        (channel.lightAvailable ? 16U : 0U) | (channel.lightValid ? 32U : 0U));
+    writer.put<uint8_t>(flags);
+    writer.put<float>(channel.temperature);
+    writer.put<float>(channel.humidity);
+    writer.put<float>(channel.pressure);
+    writer.put<float>(channel.dewPoint);
+    writer.put<float>(channel.co2Equivalent);
+    writer.put<float>(channel.brightness);
+}
+
+inline void getChannel(BinaryReader &reader, SensorChannelData &channel)
+{
+    const uint8_t flags = reader.get<uint8_t>();
+    channel.configured = (flags & 1U) != 0U;
+    channel.present = (flags & 2U) != 0U;
+    channel.bmeAvailable = (flags & 4U) != 0U;
+    channel.bmeValid = (flags & 8U) != 0U;
+    channel.lightAvailable = (flags & 16U) != 0U;
+    channel.lightValid = (flags & 32U) != 0U;
+    channel.temperature = reader.get<float>();
+    channel.humidity = reader.get<float>();
+    channel.pressure = reader.get<float>();
+    channel.dewPoint = reader.get<float>();
+    channel.co2Equivalent = reader.get<float>();
+    channel.brightness = reader.get<float>();
+}
+
+inline void serializeBinary(const Data &data, uint8_t (&output)[BINARY_RECORD_SIZE])
+{
+    const uint16_t flags = static_cast<uint16_t>(
+        (data.timestampValid ? FLAG_TIMESTAMP_VALID : 0U) |
+        (data.environmentalValid ? FLAG_ENVIRONMENTAL_VALID : 0U) |
+        (data.brightnessValid ? FLAG_BRIGHTNESS_VALID : 0U) |
+        (data.fuelGaugeValid ? FLAG_FUEL_GAUGE_VALID : 0U) |
+        (data.batteryPresent ? FLAG_BATTERY_PRESENT : 0U) |
+        (data.batterySocValid ? FLAG_BATTERY_SOC_VALID : 0U) |
+        (data.chargerValid ? FLAG_CHARGER_VALID : 0U) |
+        (data.externalPowerPresent ? FLAG_EXTERNAL_POWER : 0U) |
+        (data.chargerFault ? FLAG_CHARGER_FAULT : 0U) |
+        (data.sdStatsValid ? FLAG_SD_STATS_VALID : 0U));
+    BinaryWriter writer(output);
+    writer.put<uint8_t>(BINARY_SCHEMA_VERSION);
+    writer.put<uint16_t>(flags);
+    writer.put<uint8_t>(data.chargerState);
+    writer.put<uint32_t>(data.sequence);
+    writer.put<uint64_t>(data.timestampMs);
+    writer.put<float>(data.temperature);
+    writer.put<float>(data.humidity);
+    writer.put<float>(data.pressure);
+    writer.put<float>(data.co2Equivalent);
+    writer.put<float>(data.dewPoint);
+    writer.put<float>(data.brightness);
+    putChannel(writer, data.internal);
+    putChannel(writer, data.e0);
+    putChannel(writer, data.e1);
+    writer.put<float>(data.batteryVoltage);
+    writer.put<float>(data.batteryStateOfCharge);
+    writer.put<float>(data.batteryRatePercentPerHour);
+    writer.put<double>(data.sdPercentage);
+    writer.put<double>(data.sdUsedKiloBytes);
+    writer.put<double>(data.sdTotalKiloBytes);
+    writer.put<uint32_t>(crc32(output, writer.size()));
+}
+
+inline bool deserializeBinary(const uint8_t *input, size_t inputLength, Data &data,
+                              const char **reason = nullptr)
+{
+    const auto fail = [reason](const char *message) {
+        if (reason != nullptr)
+            *reason = message;
+        return false;
+    };
+    if (input == nullptr || inputLength != BINARY_RECORD_SIZE)
+        return fail("BINARY_SIZE");
+    if (input[0] != BINARY_SCHEMA_VERSION)
+        return fail("SCHEMA_MISMATCH");
+    uint32_t storedCrc = 0U;
+    memcpy(&storedCrc, input + BINARY_RECORD_SIZE - 4U, sizeof(storedCrc));
+    if (storedCrc != crc32(input, BINARY_RECORD_SIZE - 4U))
+        return fail("CRC_MISMATCH");
+
+    Data decoded{};
+    BinaryReader reader(input);
+    (void)reader.get<uint8_t>();
+    const uint16_t flags = reader.get<uint16_t>();
+    decoded.chargerState = reader.get<uint8_t>();
+    decoded.sequence = reader.get<uint32_t>();
+    decoded.timestampMs = reader.get<uint64_t>();
+    decoded.temperature = reader.get<float>();
+    decoded.humidity = reader.get<float>();
+    decoded.pressure = reader.get<float>();
+    decoded.co2Equivalent = reader.get<float>();
+    decoded.dewPoint = reader.get<float>();
+    decoded.brightness = reader.get<float>();
+    getChannel(reader, decoded.internal);
+    getChannel(reader, decoded.e0);
+    getChannel(reader, decoded.e1);
+    decoded.batteryVoltage = reader.get<float>();
+    decoded.batteryStateOfCharge = reader.get<float>();
+    decoded.batteryRatePercentPerHour = reader.get<float>();
+    decoded.sdPercentage = reader.get<double>();
+    decoded.sdUsedKiloBytes = reader.get<double>();
+    decoded.sdTotalKiloBytes = reader.get<double>();
+    decoded.timestampValid = (flags & FLAG_TIMESTAMP_VALID) != 0U;
+    decoded.environmentalValid = (flags & FLAG_ENVIRONMENTAL_VALID) != 0U;
+    decoded.brightnessValid = (flags & FLAG_BRIGHTNESS_VALID) != 0U;
+    decoded.fuelGaugeValid = (flags & FLAG_FUEL_GAUGE_VALID) != 0U;
+    decoded.batteryPresent = (flags & FLAG_BATTERY_PRESENT) != 0U;
+    decoded.batterySocValid = (flags & FLAG_BATTERY_SOC_VALID) != 0U;
+    decoded.chargerValid = (flags & FLAG_CHARGER_VALID) != 0U;
+    decoded.externalPowerPresent = (flags & FLAG_EXTERNAL_POWER) != 0U;
+    decoded.chargerFault = (flags & FLAG_CHARGER_FAULT) != 0U;
+    decoded.sdStatsValid = (flags & FLAG_SD_STATS_VALID) != 0U;
     data = decoded;
     if (reason != nullptr)
         *reason = "OK";

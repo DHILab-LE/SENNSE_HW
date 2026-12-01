@@ -81,11 +81,11 @@ void showPowerState(bool chargerValid, bool chargerFault,
         StatusLed::set(StatusLed::Color::BLUE_ONLY);
 }
 
+// The MPS load is never driven (see startPoeMps), so there is nothing to switch
+// off: BoardPower::set() refuses the reserved domain and only logged a failure.
 void stopPoeMps()
 {
     poeMpsActive = false;
-    if (BoardPower::isReady())
-        BoardPower::set(BoardPower::Domain::POE_MPS_RESERVED, false);
 }
 
 // The PoE maintain-power-signature load is not driven yet: the pulse

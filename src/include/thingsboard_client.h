@@ -16,9 +16,9 @@
  */
 
 /** @brief Maximum number of shared attributes requested in one response. */
-constexpr size_t THINGSBOARD_MAX_SHARED_ATTRIBUTES = 14U;
+constexpr size_t THINGSBOARD_MAX_SHARED_ATTRIBUTES = 17U; // 15 settings + fw_title, fw_version
 /** @brief Response buffer size; covers the shared attributes plus metadata. */
-constexpr size_t THINGSBOARD_MAX_RESPONSE = 16U;
+constexpr size_t THINGSBOARD_MAX_RESPONSE = 17U;
 
 using ThingsBoardClient = ThingsBoardSized<THINGSBOARD_MAX_RESPONSE>;
 using SharedAttributeRequest = Attribute_Request<2U, THINGSBOARD_MAX_SHARED_ATTRIBUTES>;

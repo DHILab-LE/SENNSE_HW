@@ -200,6 +200,23 @@ bool Max17048Driver::setVresetAlertEnabled(bool enabled)
     return writeRegisterRaw(static_cast<uint8_t>(MAX17048::Register::Status), value);
 }
 
+bool Max17048Driver::setRcomp(uint8_t rcomp, bool &changed)
+{
+    changed = false;
+    uint16_t current = 0;
+    if (!readRegister(MAX17048::Register::Config, current))
+        return false;
+    const uint16_t updated = static_cast<uint16_t>(
+        (current & static_cast<uint16_t>(~MAX17048::CONFIG_RCOMP_MASK)) |
+        (static_cast<uint16_t>(rcomp) << MAX17048::CONFIG_RCOMP_SHIFT));
+    if (updated == current)
+        return true;
+    if (!writeRegister(MAX17048::Register::Config, updated))
+        return false;
+    changed = true;
+    return true;
+}
+
 bool Max17048Driver::setVresetThresholdMillivolts(uint16_t millivolts)
 {
     if (millivolts < 2280U || millivolts > 3480U ||

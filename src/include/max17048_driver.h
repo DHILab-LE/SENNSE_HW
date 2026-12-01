@@ -96,6 +96,14 @@ public:
     bool setVresetThresholdMillivolts(uint16_t millivolts);
 
     /**
+     * @brief Set CONFIG.RCOMP (model compensation), preserving the alert/sleep fields.
+     * @param changed set to true only when a write was needed.
+     * @return false on I2C failure.
+     * @note The register is written only when the value differs; a gauge POR restores 0x97.
+     */
+    bool setRcomp(uint8_t rcomp, bool &changed);
+
+    /**
      * @brief Enable/disable the VRESET analog comparator (VRESET/ID.DIS).
      * @return false on I2C failure.
      * @note Read-modify-write preserves the threshold and factory ID byte.

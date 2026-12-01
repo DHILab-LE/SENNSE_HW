@@ -68,7 +68,7 @@ Wherever an item requires the board schematics or further hardware tests, this d
 | `src/core/network.cpp` | Ethernet, Wi-Fi, ThingsBoard connection, NTP |
 | `src/core/lora.cpp` | LMIC integration, OTAA join and uplink |
 | `src/core/thingsboard_client.cpp`, `tb_controls.cpp`, `ota.cpp` | MQTT client, shared and client attributes, OTA |
-| `src/core/onboarding.cpp` | Access point, captive DNS and configuration web pages |
+| `src/core/onboarding.cpp` | Access point, captive DNS and setup portal pages (design source: `tools/portal_preview/`; stylesheet and logos compressed into `portal_assets.h` by `tools/portal_assets.py`) |
 | `src/core/config.cpp` | `DeviceConfig`, defaults, SPIFFS/NVS persistence and migration |
 | `src/core/serial_log.cpp` | Console summary of each sample |
 | `src/include/` | Public headers; `*_registers.h` hold register maps (definitions only) |
@@ -97,7 +97,7 @@ Every wake-up from deep sleep is a full restart: RAM contents are lost, except t
 1. `beginConsole()`: serial console at 115200 baud and the wake cause (`TIMER`, `USER_BUTTON`, `POWER_ON_OR_RESET`). It also starts measuring a button press that woke the device.
 2. `initializeBoard()`: I²C, power expander with every domain off, charger interrupt, LED blue, Ethernet PHY off. A failure halts the device.
 3. `startUserButton()`: button task (factory reset).
-4. `loadConfiguration()`: SPIFFS, then NVS (see [section 8](#8-configuration-and-ota)). Without a complete configuration, `runOnboarding()` serves the portal until a restart.
+4. `loadConfiguration()`: SPIFFS, then NVS (see [section 8](#8-configuration-and-ota)). Without a complete configuration, `runOnboarding()` serves the portal until the node restarts after a save, or until 15 minutes pass with no device connected (then `sleepUntilButton()`: deep sleep, woken by the USER button only).
 5. `startServices()`: increments `cycleTick`, allocates the ThingsBoard client, initializes the fuel gauge and the charger (`sensorSetup()`) and configures NTP.
 
 **`Application::loop()`**, one pass per wake-up:
@@ -109,9 +109,11 @@ flushDeliveryEvents()  delivery log on the microSD card
 enterDeepSleep()       BSEC2 state save -> all domains off -> timer + USER button wake-up
 ```
 
-- A transmission is due when `cycleTick >= dataSendEvery`. After an attempt, successful or not, `cycleTick` returns to 0. `cycleTick` is kept in RTC memory, so a power cycle resets it.
+- A transmission is due when `cycleTick >= dataSendEvery`. After an attempt, successful or not, `cycleTick` returns to 0. `cycleTick` is kept in RTC memory. After a boot that is not a deep-sleep wake-up (power-on, factory reset, portal save, OTA), `startServices()` sets `cycleTick = dataSendEvery - 1`, so the first cycle transmits (log `[SCHEDULE] First cycle after start-up: transmitting now`; since 0.0.11).
+- If the ThingsBoard client could not be allocated, `loop()` retries once and otherwise goes to deep sleep; the next wake-up boots again (since 0.0.13; before, it stayed awake in a 1 s loop).
+- **Button held at sleep time (since 0.0.10).** `UserButton::waitForRelease()` runs before the power domains go off (and before the portal's 15-minute sleep). While the button is held it waits for the release, at most 7 s, so the button task can complete the 5-second factory-reset count. Before, a cycle without transmission (about 3 s awake) went to sleep with the button held; the EXT0 wake-up (low level) was immediate and the count restarted from zero, so a long press never reached the reset.
 - A sample without a valid environmental reading (no valid BME688) is logged on the microSD card only. When a transmission is due, the samples already queued are still sent.
-- The deep-sleep duration is `baseIntervalSeconds`. Wake sources are the timer and the USER button (EXT0, low level).
+- The wake-up period is fixed at 300 s (`SAMPLE_INTERVAL_SECONDS`, BSEC2 ULP); the sleep time is 300 s minus the time spent awake. Wake sources are the timer and the USER button (EXT0, low level).
 
 ### 2.4 Timing of a cycle
 
@@ -119,13 +121,13 @@ The time spent awake adds to the sleep interval. The main bounds in the code are
 
 | Step | Bound |
 |---|---|
-| BME688/BSEC2 sample, per sensor | Up to 7 s (two 3 s BSEC2 periods plus 1 s) |
+| BME688/BSEC2 sample, per sensor | Up to 15 s (one ULP measurement) |
 | OPT3004 conversion | About 100 ms; timeout 1 s (internal) or 1.5 s (external) |
-| Ethernet DHCP | 10 s |
+| Ethernet | 6 s without link (no cable), otherwise 10 s for an IP address. After a session without link, Ethernet is skipped for about an hour (see section 6.1). |
 | Wi-Fi | 3 attempts. Each waits up to 15 s for association, then up to 3 ThingsBoard connection attempts 2 s apart. |
 | Shared-attribute request | Up to 5 s |
-| OTA assignment check | 5.5 s, plus the full download time if an update starts |
-| LoRaWAN, per record | Join window boost 3.8 s at start-up; up to 3 attempts of 6 s, plus up to 12 s for the uplink to complete |
+| OTA assignment check | Only when the shared attributes report another firmware version (or do not arrive): 5.5 s, plus the full download time |
+| LoRaWAN, per record | Join (first session after a boot that is not a deep-sleep wake-up): window boost 3.8 s; up to 3 attempts of 6 s, plus up to 12 s for the uplink to complete |
 
 The worst case of a cycle with every transport failing is therefore much longer than the base interval. This has not been measured.
 
@@ -188,7 +190,9 @@ The bus runs at 400 kHz with a 50 ms timeout on GPIO32/GPIO33. Helpers: `begin()
 | Item | Detail |
 |---|---|
 | Function | RGB status LED (common anode): P0 blue, P1 green, P2 red |
-| Files | `tca6507_registers.h`, `tca6507_driver.h/.cpp`; `led_controller.h/.cpp` (`StatusLed::set(Color)`); colour policy in `BoardSupport::showPowerState()` |
+| Files | `tca6507_registers.h`, `tca6507_driver.h/.cpp`; `led_controller.h/.cpp` (`StatusLed::set(Color)`, `setOverride(Color)`, `clearOverride()`); colour policy in `BoardSupport::showPowerState()` |
+| Priority signals (0.0.9) | `setOverride()` takes priority over `set()`, which then only records the requested colour (shown again by `clearOverride()`); `set(OFF)` still switches the LED off and ends the override. Used by the USER button task (white while held, three red flashes and steady red when the factory reset starts) and by the setup portal (magenta blinking at 1 Hz, steady green after a save). |
+| Concurrency | The USER button runs in its own FreeRTOS task. `BoardPower::begin/set/allOff` and the `StatusLed` functions hold one recursive mutex (`BoardPower::Lock`), because `BoardPower::set()` rewrites a cached output register and both modules call each other. Individual I²C transfers are serialized by the `Wire` library. |
 | API | `probe`, `readRegister`, `writeRegister`, `setOutputs`, `writeSelect` (three Select registers in one auto-increment transfer), `allOff`, `setMaximumIntensity`, `setBlinkTiming` |
 | Limitations | The EN pin is the `LED` power domain, not a driver function. `StatusLed::set()` returns `false` with no bus activity while an external port is powered. |
 | Precautions | Every access is subject to the 0x45 guard. Do not drive the LED from code that runs while E0 or E1 is powered. The intensity depends on the channel resistors fitted on the board, which are not documented here. |
@@ -199,11 +203,12 @@ The bus runs at 400 kHz with a 50 ms timeout on GPIO32/GPIO33. Helpers: `begin()
 |---|---|
 | Function | Cell voltage, state of charge (SOC), charge/discharge rate, alerts |
 | Files | `max17048_registers.h`, `max17048_driver.h/.cpp` |
-| Used by the application | `begin()` (VERSION read only), `read()` (VCELL, SOC, CRATE, STATUS) |
+| Used by the application | `begin()` (VERSION read only), `read()` (VCELL, SOC, CRATE, STATUS), `setRcomp()` (temperature compensation, since 0.0.12) |
 | Typed API | `readVoltageVolts`, `readStateOfChargePercent` (not clamped, range about 0–256 %), `readRatePercentPerHour`, `readDeviceVersion`, `readStatus`; alert configuration: `setLowSocAlertThresholdPercent`, `setVoltageAlertThresholdsMillivolts`, `setVresetAlertEnabled`, `setVresetThresholdMillivolts`, `setVresetComparatorEnabled`, `setSocChangeAlertEnabled`, `clearAlertOutput`, `clearStatusFlag`, `setHibernateThresholds` |
 | Commands | `requestQuickStart()` and `requestPowerOnReset()` return `Max17048CommandResult`. An ACK does not prove execution; for POR the datasheet expects no ACK. |
 | Raw access | `readRegister`/`writeRegister` (typed; refuse read-only, mixed and special entries) and `readRegisterRaw`/`writeRegisterRaw` (no validation) |
-| Limitations | The firmware loads no custom battery model and writes no configuration, so the gauge runs on its default model. The TABLE window (0x40–0x7F) and its unlock keys are not handled by any API. |
+| Temperature compensation | Every cycle with a valid BME688 reading, `compensateFuelGaugeTemperature()` (`sensors.cpp`) sets CONFIG.RCOMP with the datasheet formula and the generic-model values: RCOMP = 0x97 + (T − 20) × (−0.5) above 20 °C, 0x97 + (T − 20) × (−5.0) below, clamped to 0–255 and rounded. T is the board temperature, used as an estimate of the cell temperature. The register is written only when the value changes (log `[POWER] Fuel gauge RCOMP set to 0x95 for 23.2 C`); a gauge POR restores 0x97. |
+| Limitations | The firmware loads no custom battery model, so the gauge runs on its generic model. The MAX17048 does not use the cell capacity: SOC comes from the voltage model. A model for a specific cell is produced by the manufacturer's characterization and cannot be derived by the firmware. During the 300 mA charge of 28/11/2026 (constant current, so the true SOC should rise linearly) the reported SOC rose at about 9, 13 and 5 %/h in three voltage ranges. The TABLE window (0x40–0x7F) and its unlock keys are not handled by any API. |
 | Precautions | See [section 9](#9-known-limitations-and-security-considerations), *MAX17048 ModelGauge*. |
 
 ### 3.5 BQ25186 charger
@@ -212,7 +217,7 @@ The bus runs at 400 kHz with a 50 ms timeout on GPIO32/GPIO33. Helpers: `begin()
 |---|---|
 | Function | Single-cell charger and power path; reports input power good, charge state and faults |
 | Files | `bq25186_registers.h` (TI datasheet Rev. A), `bq25186_driver.h/.cpp` |
-| Used by the application | At every wake-up, `begin(4200, 300)` disables the I²C watchdog and sets the charge voltage to 4.20 V and the fast-charge current to 300 mA (about 0.1C for the 2900 mAh 18650 cell fitted; 100 mA until 27/11/2026, too low for the board's load). The input current limit stays at the chip default (500 mA) and is shared with the load. `read()` runs at start-up and after the sensor acquisition. |
+| Used by the application | At every wake-up, `begin(4200, 300)` disables the I²C watchdog and sets the charge voltage to 4.20 V and the fast-charge current to 300 mA (two 2900 mAh 18650 cells in parallel, about 0.05C per cell; 100 mA until 27/11/2026, too low for the board's load). The input current limit stays at the chip default (500 mA) and is shared with the load. The safety timer is raised from the factory 6 h to the 12 h maximum (written only when different). A full charge of both cells takes about 20 h, so when the charger reports "not charging" with VIN power-good, thermistor normal and the cell between 2.5 V and 4.18 V (4.0 V until 0.0.11; the 12 h timer can expire in the constant-voltage phase, seen at 4.185 V, and the automatic recharge does not resume a timed-out charge; a cell that finished normally reports "charge done" and is not restarted), the firmware toggles `CHG_DIS` to restart the charge, at most once an hour (`restartStalledCharge()` in `sensors.cpp`, log line `[POWER] Charger: not charging ... restart sent`). `read()` runs at start-up and after the sensor acquisition; STAT1 is therefore read twice per cycle and its read-to-clear bits (safety timer flag) are usually consumed by the first read. |
 | Status API | `readLiveStatus` (STAT0; no side effects), `readAndClearStatus1` (STAT1; consumes RC bits), `readAndClearFlags` (FLAG0; read-to-clear), `readDeviceId`, `readConfiguration`, `readInterruptMasks` |
 | Configuration API | `setChargeVoltageMillivolts`, `setFastChargeCurrentMilliamps`, `setChargingEnabled`, `setPrechargeMultiplier`, `setTerminationCurrent`, `setPrechargeVoltage`, `setRechargeThreshold`, `setInputCurrentLimitMilliamps`, `setSafetyTimer`, `setWatchdog`, `setThermalRegulation`, `setSafetyTimerSlowEnabled`, `setSysRegulation`, `setSysMode`, `setThermistorThresholds`, thermistor options, `setInterruptMasked` |
 | Mode commands | `enterShipMode`, `enterShutdownMode`, `requestSoftwareReset`, `requestHardwareReset`. All return `Bq25186CommandResult`; an ACK confirms only the I²C write. |
@@ -297,15 +302,18 @@ A BME688 sample is **valid** when all four outputs were produced inside the acqu
 
 ### 4.2 BSEC2 configuration
 
-- Configuration blob: `bme688_sel_33v_3s_4d` from the BSEC2 package (BME688, 3.3 V, 3 s low-power rate, 4-day calibration history).
-- Subscribed outputs, at `BSEC_SAMPLE_RATE_LP`:
+- Configuration blob: `bme688_sel_33v_300s_4d` from the BSEC2 package (BME688, 3.3 V, 300 s ultra-low-power rate, 4-day calibration history). Until 27/11/2026 the 3 s low-power blob was used; its CO2-equivalent never left the initial 500 ppm (accuracy 0).
+- Subscribed outputs, at `BSEC_SAMPLE_RATE_ULP`:
   - heat-compensated temperature;
   - heat-compensated humidity;
   - raw pressure;
   - CO2-equivalent;
   - stabilization status (subscribed but not used to judge validity).
 - One BSEC2 instance per sensor. The internal instance uses static memory; the E0 and E1 instances are allocated on first use.
-- **Each wake-up starts BSEC2 from scratch:** `begin()`, `setConfig()`, then the saved state is restored and BSEC2 runs until one valid output is produced. BSEC2 receives its time from the processor's millisecond counter, which restarts at every wake-up. The device then sleeps for the base interval, instead of calling BSEC2 every 3 s as the selected sample rate assumes. **The effect of this operating mode on the accuracy and calibration of the CO2-equivalent output has not been characterized.**
+- **Each wake-up starts BSEC2 from scratch:** `begin()`, `setConfig()`, then the saved state is restored (from RTC memory after deep sleep, from NVS otherwise; NVS is written every 6 h) and BSEC2 runs until one valid output is produced (timeout 15 s).
+- **Time base:** BSEC2 requires increasing timestamps. `beginBsec()` passes `bsecClockMs()`, the RTC timer in milliseconds, which counts from power-on through deep sleep (Bsec2's default `millis()` restarts at every wake-up). The clock is kept in 64 bits (`bsecClock64Ms()`, RTC timer plus `bsecClockOffsetMs`) and handed to Bsec2 modulo 0xFFFFFFFF. Bsec2 adds 0xFFFFFFFF ms per overflow it sees, but its counter restarts at 0 with every boot, so after each `begin()` `bsecPrimeOverflowCounter()` brings it to the right value through the public `getTimeMs()`; without it BSEC would see time go back after 49.7 days and stop measuring. The clock value is saved with each NVS state write (key `clock`); after a boot that is not a deep-sleep wake-up the RTC offset is reset (RTC memory survives a software restart, but a new image can move its variables) and the clock resumes from the saved value plus 300 s. The I²C callbacks are the BME68x library's `bme68xI2cRead/Write`.
+- **Cycle:** the sample interval is fixed at `SAMPLE_INTERVAL_SECONDS` = 300 s, measured from wake-up to wake-up (the sleep time is 300 s minus the time spent awake), to match the ULP rate.
+- The console prints `BSEC: CO2eq accuracy N/3 | stabilization | status | time` after each acquisition. Accuracy rises from 0 to 3 as BSEC2 calibrates (the 4-day configuration needs days of operation).
 
 ### 4.3 BSEC2 state handling
 
@@ -355,7 +363,7 @@ See the table in [section 3.2](#32-tca6408a-io-expander-power-domains). Every do
 
 The firmware does not distinguish between USB and PoE supply. "External power" is the BQ25186 **VIN power-good** bit (STAT0). Which inputs feed VIN, and how PoE is connected to the power path, depends on the board schematics and is not documented here.
 
-- **PoE maintain-power-signature (MPS) load.** `BoardSupport::startPoeMps()` deliberately does nothing: the pulse waveform has not been characterized on the hardware. Whether a PoE source keeps supplying the board while it sleeps at low current has not been verified.
+- **PoE maintain-power-signature (MPS) load.** `BoardSupport::startPoeMps()` deliberately does nothing: the pulse waveform has not been characterized on the hardware. `stopPoeMps()` only clears its flag (until 0.0.12 it asked `BoardPower::set()` for the reserved domain, which always refused and logged `Domain update failed domain=POE_MPS_RESERVED` at every cycle). Whether a PoE source keeps supplying the board while it sleeps at low current has not been verified.
 - **SUPPLY_STATUS** (expander P7) can be read with `BoardPower::supplyStatus()`, but the application does not use it (see [section 3.2](#32-tca6408a-io-expander-power-domains)).
 
 ### 5.3 MAX17048 and BQ25186 in the application
@@ -365,7 +373,7 @@ The firmware does not distinguish between USB and PoE supply. "External power" i
 | `batteryVoltage` | MAX17048 VCELL | `fuelGaugeValid` (the four registers were read) |
 | `batteryStateOfCharge` | MAX17048 SOC, normalized | `batterySocValid` |
 | `batteryRatePercentPerHour` | MAX17048 CRATE | `fuelGaugeValid` |
-| `batteryPresent` | VCELL > 2.0 V | See section 5.6 |
+| `batteryPresent` | Gauge valid, VCELL ≥ 2.5 V and, on external power at ≥ 4.10 V, the CHG_DIS test | See section 5.6 |
 | `chargerState` | BQ25186 STAT0 CHG_STAT | `chargerValid` |
 | `externalPowerPresent` | BQ25186 STAT0 VIN power good | `chargerValid` |
 | `chargerFault` | STAT1 ≠ 0, or FLAG0 ≠ 0 when FLAG0 was read | `chargerValid` |
@@ -390,7 +398,7 @@ The LED shows red for `chargerFault`, yellow for external power with `chargerSta
 ### 5.6 Invalid acquisitions and battery detection
 
 - If the fuel gauge cannot be read, voltage, SOC and rate are NaN and `batteryPresent` is false. If the charger cannot be read, its fields stay 0/false. See [section 7.7](#77-representation-of-invalid-values) for how these appear in the outputs.
-- **Battery presence is inferred from the cell voltage alone (more than 2.0 V).** Whether the gauge can read more than 2.0 V when no cell is fitted, for example from the charger output, depends on the power-path design. This has not been verified, so `batteryPresent` must not be treated as proof that a cell is connected. Neither device provides a dedicated cell-presence signal in this firmware.
+- **Battery presence (since 0.0.17).** Without a cell, on external power the BQ25186 holds BAT at the 4.20 V regulation voltage and the MAX17048, powered from BAT, reads it as a full battery (up to 0.0.16 such nodes reported `batteryPresent = true` and 100 %). The firmware now treats a gauge reading as a cell when the gauge is valid and VCELL ≥ 2.5 V, except on external power at VCELL ≥ 4.10 V, where the reading is ambiguous. In that case it disables charging (CHG_DIS) for up to 1.5 s and polls the gauge every 50 ms: with a cell the gauge keeps reading the cell; without one BAT collapses in about 0.5 s and the gauge stops answering (then the gauge is given 600 ms to restart). The result is kept in RTC memory and the test repeats at most once an hour, because toggling CHG_DIS also restarts the charger safety timer. Measured on four boards with `tools/battery_probe/`. When `batteryPresent` is false, voltage, SOC and rate are sent as 0. A full cell fitted while external power is present can be reported absent for up to one hour.
 
 ---
 
@@ -398,7 +406,7 @@ The LED shows red for `chargerFault`, yellow for external power with `chargerSta
 
 ### 6.1 Transport order and fallback (`Transmission::sendWithFallback`)
 
-1. **Ethernet** is always tried first.
+1. **Ethernet** is tried first. After a session in which the cable link never came up, the following sessions skip it and it is probed again about once an hour (`ethernetSkipsLeft` in RTC memory, `transmission.cpp`: 5 skipped sessions with a 10-minute send interval; log `[NETWORK] Ethernet skipped (...)`). This saves about 6 s per session without a cable. A link without an IP address does not cause skips, every boot that is not a deep-sleep wake-up probes Ethernet, and Ethernet is never skipped when neither Wi-Fi (SSID) nor LoRaWAN is configured (since 0.0.13).
 2. `connectionPriority = true`: then **Wi-Fi**, then **LoRaWAN** (if enabled).
 3. `connectionPriority = false`: then **LoRaWAN** (if enabled), then **Wi-Fi**.
 
@@ -406,10 +414,14 @@ The first transport that delivers the data ends the sequence. Each transport is 
 
 1. shared-attribute request (and saving of any changes);
 2. client-attribute publication;
-3. queued records, oldest first;
+3. queued records, oldest first, with no pause between them (300 ms per record until 0.0.13);
 4. the current record, if it was not queued;
-5. MQTT flush;
-6. OTA check.
+5. MQTT flush (two client loops 50 ms apart; three 100 ms pauses until 0.0.14);
+6. OTA check, only if another firmware version is assigned; otherwise the firmware status report.
+
+After the session the MQTT connection is closed and Wi-Fi is switched off with no settling pauses: the driver calls are synchronous. Until 0.0.14 fixed pauses (500 + 1000 + 500 ms) made the Wi-Fi shutdown last about 2.1 s per session.
+
+The session also runs at the transmission interval when the current sample is invalid (no valid BME slot), with or without queued records: it is the only way for a node whose sensor fails to receive shared attributes and an OTA update.
 
 ### 6.2 Ethernet and Wi-Fi
 
@@ -418,14 +430,15 @@ The first transport that delivers the data ends the sequence. Each transport is 
 | Addressing | DHCP only. The static-address code for Ethernet exists, but is not called. | DHCP, or `staticIP` with a /24 subnet, gateway `x.x.x.1`, DNS 1.1.1.1 / 1.0.0.1 |
 | Security | — | WPA/WPA2-Personal (`wifiAuthMode = psk`) or WPA2-Enterprise with EAP-PEAP or EAP-TTLS, MSCHAPv2 inner method (`peap`, `ttls`). For Enterprise, an optional CA certificate (`/wifi_ca.pem` on SPIFFS) validates the RADIUS server. EAP-TLS (client certificates) is not supported. |
 | Conflict detection | — | Ping test of the requested address, with up to 50 alternatives. The test runs before the association, so its effectiveness has not been established. |
-| Timeouts | 10 s for an IP address | 15 s association per attempt (25 s with WPA2-Enterprise), 3 attempts |
+| Timeouts | 6 s for a link, 10 s for an IP address | 15 s association per attempt (25 s with WPA2-Enterprise), 3 attempts; 6 s for a fast-reconnect attempt (WPA-Personal) |
+| Fast reconnect (since 0.0.14) | — | After a successful association the AP's BSSID and channel are kept in RTC memory (`WiFiFastConnect`, checked with a magic value and a hash of the SSID) and, after a deep-sleep wake-up, passed to `WiFi.begin()` so the station joins that AP without a full scan. A failed targeted attempt drops the cache, so the next attempt scans. `WiFi.persistent(false)` keeps the driver from rewriting its own NVS copy of the station settings. Log lines `[WIFI] Fast reconnect: ...` and `[WIFI] Associated in N ms (...)`. |
 | Diagnostics | — | Every station disconnection is logged on the console with its reason code, for example `201` (SSID not found, e.g. a 5 GHz-only network), `202`/`23` (authentication rejected), `15`/`204` (handshake timeout). |
 | Host name | `SENNSE_CNR_TEST` | Framework default |
-| Attributes sent on connection | `macAddress`, `connectionType`, `ipAddress`, `bmeCalibrationMode`, `connectionPriority`, `externalSensorsEnabled` | None. The Wi-Fi path connects the client directly. The `wifiRSSI` attribute in `connectToThingsBoard()` is therefore not sent. |
+| Attributes sent on connection | None: the device attributes are published by `publishConfigAttributes()` (section 8.5) | `wifiRSSI` at every session; the rest as for Ethernet |
 
 Both transports use one MQTT client (`thingsboard_client.cpp`) over a plain TCP connection to `thingsBoardServer:thingsBoardPort`, authenticated with the device token. The send and receive buffers are both `maxMessageSize` bytes.
 
-**Time synchronization.** After each successful ThingsBoard connection, NTP (`pool.ntp.org`) is configured and the firmware waits 500 ms. Completion of the synchronization is not checked. The ESP32 keeps the system time through deep sleep but loses it when power is removed. The configured offset (UTC+1, plus a fixed 1 h daylight offset) affects local-time functions only: every recorded timestamp is UTC. **A device that transmits only over LoRaWAN never synchronizes its clock.** Its records then carry no timestamp, unless the clock was set by an earlier ThingsBoard session and power has not been interrupted since.
+**Time synchronization.** SNTP (`pool.ntp.org`) is started at boot (`beginTimeSync()`) and requested again as soon as Ethernet or Wi-Fi has an address (`requestTimeSync()`); completion is signalled by the SNTP callback. At the end of a ThingsBoard session `completeTimeSync(5000)` keeps the link up until the answer arrives (at most 5 s from the request), but only when the time is not yet trusted or the last sync is more than 6 hours old (the RTC slow clock drifts in deep sleep); otherwise the session ends without waiting. The answer usually takes longer than the 3 s of a normal session. The system time is trusted (`isSystemTimeSynced()`) only after a sync since the last boot that was not a deep-sleep wake-up: after a software restart (OTA, portal, crash) ESP-IDF's RTC time bookkeeping can be read from the wrong address if the new image has a different RTC memory layout, which gave a 2019 date on 28/11/2026. Until then records carry no timestamp. The ESP32 keeps the system time through deep sleep but loses it when power is removed. The configured offset (UTC+1, plus a fixed 1 h daylight offset) affects local-time functions only: every recorded timestamp is UTC. **A device that transmits only over LoRaWAN never synchronizes its clock.** Its records then carry no timestamp, unless the clock was set by an earlier ThingsBoard session and power has not been interrupted since.
 
 ### 6.3 LoRaWAN
 
@@ -436,14 +449,14 @@ Both transports use one MQTT client (`thingsboard_client.cpp`) over a plain TCP 
 | Data rate and power | ADR enabled. Initial setting SF9 at 14 dBm (`LMIC_setDrTxpow`). Clock error tolerance 1 %. |
 | Uplink | Unconfirmed, FPort `loraAppPort` (2 if 0), one 36-byte record per uplink |
 | Downlinks | Not processed (their size is printed in debug builds only) |
-| Session | **Not preserved across deep sleep.** Every transmission cycle that uses LoRaWAN starts LMIC again and performs a new OTAA join. |
+| Session | Since 0.0.7, kept across deep sleep in RTC memory (`LoraRtcSession` in `lora.cpp`): network ID, DevAddr, session keys, uplink and downlink counters, data rate, ADR TX power, link-check counter (`adrAckReq`), RX2 and RX1 parameters, channels. Saved on `EV_JOINED` and at the end of every LoRaWAN session (`loraEnd()`), restored with `LMIC_setSession()` at the next deep-sleep wake-up. A new OTAA join happens after any boot that is not a deep-sleep wake-up, when DevEUI, AppEUI or AppKey change, and when LMIC itself decides to rejoin (link check: ADRACKReq after 64 uplinks without a downlink, lower data rate every 32 further uplinks, rejoin at the lowest one). Log: `[LORA] Session restored | DevAddr … | uplink counter N`. **Not yet tested over the air.** Before 0.0.7 every LoRaWAN cycle performed a new OTAA join. |
 | Duty cycle | Enforced by LMIC. Queued records are sent one per uplink, oldest first. |
 
 **Retry handling.** `loraJoinAndSend()` makes up to 3 attempts of 6 s. In each attempt it services LMIC, joins if needed and queues the uplink as soon as LMIC is idle. After queuing, it waits up to 12 s for `EV_TXCOMPLETE`. A queuing rejection is reported with the LMIC error code. When a record fails, the remaining records stay queued and the radio is switched off.
 
 **Limits of the delivery confirmation.** Success means that LMIC finished its local transmit and receive-window procedure (`EV_TXCOMPLETE`) for an **unconfirmed** uplink. It does not prove that a gateway or the network server received the frame. The record is nevertheless removed from the queue and logged as `SENT`. A frame lost on air is not retransmitted.
 
-The repeated joins increase airtime. Their interaction with the network server's DevNonce handling and join policy, and with long-term operation, has not been assessed.
+Before 0.0.7 the join at every cycle also used a random 16-bit DevNonce (`os_getRndU2()` at `LMIC_reset()`); network servers following LoRaWAN 1.0.3 reject a DevNonce already used, so with one join every 10 minutes repeated nonces become likely within days. With the saved session a join happens only after a power-up, a restart or a dead link.
 
 ### 6.4 Shared SPI bus: LoRa and microSD
 
@@ -558,6 +571,8 @@ sequence,record_timestamp_utc,record_ts,event,transport,event_timestamp_utc,even
 - The environmental values of an invalid sample are written as zero, with `data_environmentalValid` set to `false`.
 - `SENT` means that the record was handed to the MQTT client or completed a LoRaWAN uplink. `DISCARDED` means it was dropped from a full queue.
 - Delivery events are collected in RAM, up to 16 per cycle, and written after the transmission attempt. Events are lost if power fails before they are written.
+- Format the card as FAT32 (FAT16 for small cards) with the standard cluster size, 32 KB for cards above 32 GB. exFAT has not been tested. A 54 GB card formatted FAT32 with 512-byte clusters was never mounted (29/11/2026); after reformatting with 32 KB clusters it worked.
+- The board has no card-detect line: without a card, a mount attempt fails after about 0.64 s. When the record of a cycle could not be logged because the card did not mount, the delivery events of that cycle are dropped without a second attempt (since 0.0.15). The card is tried again at the next wake-up.
 - When the card is at least 90 % full, whole monthly files (records and delivery) of the oldest month are deleted until usage falls below 85 %. At most 24 months are deleted per session. The current month, the newest month on the card and `records_undated.csv` are never deleted.
 - The microSD statistics in a record are read just before the record is written, so the card and the transmission report the same values.
 
@@ -565,21 +580,21 @@ sequence,record_timestamp_utc,record_ts,event,transport,event_timestamp_utc,even
 
 | Item | Detail |
 |---|---|
-| Namespace | `data_buffer`; keys `schema` (currently 4), `count`, `d0` … `d4` |
-| Content | JSON serialization of the complete `Data`, including per-channel values. Special float values are stored as text. |
+| Namespace | `data_buffer`; keys `schema` (currently 5), `head` (slot of the oldest record), `count`, `b0` … `b4` (binary records), `d0` … `d4` (JSON records written by firmware before 0.0.6) |
+| Content | Since 0.0.6 (schema 5): a 155-byte binary record of the complete `Data` (`serializeBinary()` in `data_buffer_record.h`): version, flags (including the fuel-gauge, SOC and charger validity flags that the JSON record lost), sequence, timestamp, aggregated values, the three channels, battery values and microSD statistics, little-endian, with a CRC-32. Floats are stored as IEEE bits, so NaN and infinities survive. The JSON record of schema 4 took up to about 1.4 KB, about 46 NVS entries instead of about 6. |
 | Capacity | **5 samples** |
-| Policy | FIFO. Only samples with a valid environmental reading are queued. When the queue is full, the oldest sample is discarded (logged `DISCARDED`) before the new one is added. |
+| Policy | Circular queue of 5 slots: adding or removing a sample rewrites one slot and one index. FIFO. Only samples with a valid environmental reading are queued. When the queue is full, the oldest sample is discarded (logged `DISCARDED`) before the new one is added. |
 | Sending | Oldest first. The first failure stops the transfer, so that a later sample never overtakes an earlier one. Delivered samples are then removed. |
-| Compatibility | Records of schema 2 and 3 are converted when read: their sequence number is 0, and schema 2 brightness is recomputed. Any other unreadable backlog is deleted the first time the queue is accessed. |
+| Compatibility | A slot is read from `bN` if present, otherwise from the JSON key `dN`; writing a slot removes its `dN`. JSON records of schema 2 and 3 are converted when read: their sequence number is 0, and schema 2 brightness is recomputed. When the stored schema is 2–4 (a queue written by older firmware, or after a downgrade), leftover `bN` records are deleted as stale. Firmware before 0.0.6 does not know schema 5 and deletes the queue (the samples stay on the microSD card). Any other unreadable backlog is deleted the first time the queue is accessed. A record that fails its CRC or size check is reported as `[BUFFER][ERROR] Record N rejected`. |
 | Record counter | Namespace `record_seq`, key `next`. It increases by one per acquisition; 0 means unknown. |
 
-**Records that are not transmitted** stay in the queue until they are delivered or displaced by newer samples. Once displaced, they exist only on the microSD card. With the default timing (30 s acquisitions, transmission every second cycle), five queued samples cover only a few minutes of outage. A factory reset erases the queue and restarts the record counter at 1, so sequence numbers on the card can repeat after a reset.
+**Records that are not transmitted** stay in the queue until they are delivered or displaced by newer samples. Once displaced, they exist only on the microSD card. With the default timing (300 s acquisitions, transmission every second cycle), five queued samples cover about 25 minutes of outage. A factory reset erases the queue and restarts the record counter at 1, so sequence numbers on the card can repeat after a reset.
 
 ### 7.7 Representation of invalid values
 
 | Output | Invalid environmental sample | Invalid fuel gauge or charger | No valid light sensor | Card unavailable |
 |---|---|---|---|---|
-| ThingsBoard / LoRaWAN | Not queued or transmitted | Values sent as **0** or `false`, with no validity indication | `data_brightnessValid = false`; brightness omitted (LoRaWAN: 0, flag clear) | `data_sdValid = false`; statistics omitted (LoRaWAN: 0, flag clear) |
+| ThingsBoard / LoRaWAN | Not queued or transmitted (the session still runs, section 6.1) | Values sent as **0** or `false`, with no validity indication | `data_brightnessValid = false`; brightness omitted (LoRaWAN: 0, flag clear) | `data_sdValid = false`; statistics omitted (LoRaWAN: 0, flag clear) |
 | microSD CSV | Written; `data_environmentalValid = false`, values 0 | Fields empty | `data_brightness` empty | Not written |
 
 The record format has no validity flag for the environmental values, the battery values or the charger values. A transmitted 0 V battery voltage or 0 % SOC can therefore mean either a real reading or a failed reading. Only the microSD log distinguishes them.
@@ -624,11 +639,12 @@ python tools/sd/sd_report.py <folder> --not-sent      # also list the records th
 | 18 | `firmwareVersion` | ≤ 15 chars | `0.0.2` | — | — | Fixed by the firmware; stored values are ignored |
 | 19 | `firmwareFailureRetries` | uint8 | `12` | — | — | OTA chunk retries |
 | 20 | `firmwarePacketSize` | uint16 | `4096` | — | — | OTA chunk size in bytes |
-| 21 | `baseIntervalSeconds` | uint32 | `30` | 15–3600 | 1–86400 | Deep-sleep time; 0 is treated as 30 |
+| 21 | `baseIntervalSeconds` | uint32 | `300` | fixed | ignored | Fixed at 300 s (BSEC2 ULP); stored values are overwritten at boot |
 | 22 | `dataSendEvery` | uint16 | `2` | 1–1000 | 1–1000 | Transmission every N acquisitions; 0 is treated as 1 |
 | 23 | `wifiAuthMode` | `psk`, `peap`, `ttls` | `psk` | Yes | — | Wi-Fi security. Unknown values are treated as `psk`. |
 | 24 | `wifiEapUsername` | ≤ 64 chars | empty | Yes | — | Enterprise account (inner identity). Required for `peap`/`ttls`. |
 | 25 | `wifiEapIdentity` | ≤ 64 chars | empty | Yes | — | Enterprise outer (anonymous) identity; empty = username |
+| 26 | `sdLogEnabled` | bool | `true` | Yes | `sdLogEnabled` | Local history on the microSD card (since 0.0.18). When `false`, the card is never powered, nothing is written to it and `data_sdValid` is `false`. |
 
 The optional RADIUS CA certificate is not part of `DeviceConfig`: it is stored as the PEM file `/wifi_ca.pem` on SPIFFS (at most 4096 bytes), set or removed from the portal or included in the SPIFFS image, and deleted by a factory reset.
 
@@ -639,14 +655,14 @@ The optional RADIUS CA certificate is not part of `DeviceConfig`: it is stored a
 3. ThingsBoard shared attributes, for the parameters marked above.
 4. A factory reset, which restores the defaults.
 
-Portal and attribute values are range-checked as shown. The portal and `config.json` do not validate the LoRaWAN values as hexadecimal, and shared attributes check only their length. A configuration counts as complete (`isConfigValid()`) when `onboardingCompleted` is true and either the ThingsBoard server, token and a non-zero port are set, or LoRaWAN is enabled with a hexadecimal DevEUI, AppEUI and AppKey of the right lengths and a port no greater than 223.
+Portal and attribute values are range-checked as shown. Since 0.0.7 the portal validates the LoRaWAN values as hexadecimal; `config.json` does not, and shared attributes check only their length. A configuration counts as complete (`isConfigValid()`) when `onboardingCompleted` is true and either the ThingsBoard server, token and a non-zero port are set, or LoRaWAN is enabled with a hexadecimal DevEUI, AppEUI and AppKey of the right lengths and a port no greater than 223.
 
 ### 8.2 SPIFFS and NVS precedence
 
 `loadConfig()` reads `/config.json` from SPIFFS first:
 
 - The file is accepted if it is at most 3072 bytes, parses as JSON and contains `onboardingCompleted`. Missing keys take their defaults. An accepted file is used even if it is incomplete, for example the template. The NVS copy is then not consulted, and the portal opens.
-- If the accepted configuration is complete, it is also copied to NVS (namespace `device_config`, key `config`, binary `DeviceConfig`, schema key `cfgSchema` = 5).
+- If the accepted configuration is complete, it is also copied to NVS (namespace `device_config`, key `config`, binary `DeviceConfig`, schema key `cfgSchema` = 6).
 - If the file is missing or not accepted, the NVS copy is used, and SPIFFS is rewritten from it. If neither is usable, the defaults apply.
 - `saveConfig()` writes both copies.
 - At boot, SPIFFS is mounted with formatting on failure, so a corrupted or missing file system is recreated empty.
@@ -655,14 +671,14 @@ The NVS copy is a binary image of the `DeviceConfig` structure. Any change to th
 
 ### 8.3 Compatibility with earlier configurations
 
-- **NVS.** Schema 1 (before external sensors; `hasTwoBME`), schema 2 (`e0Enabled`/`e1Enabled`) schema 3 and schema 4 (before WPA2-Enterprise; Wi-Fi mode set to `psk`) are migrated to schema 5 and saved. Other layouts are ignored, and the defaults apply.
-- **SPIFFS.** Without `wifiAuthMode`, Wi-Fi is WPA/WPA2-Personal. Without `externalSensorsEnabled`, the value is derived from `e0Enabled`/`e1Enabled`, or else from `hasTwoBME`, and the file is rewritten.
+- **NVS.** Schema 1 (before external sensors; `hasTwoBME`), schema 2 (`e0Enabled`/`e1Enabled`) schema 3, schema 4 (before WPA2-Enterprise; Wi-Fi mode set to `psk`) and schema 5 (before `sdLogEnabled`, set to `true`) are migrated to schema 6 and saved. Other layouts are ignored, and the defaults apply.
+- **SPIFFS.** Without `sdLogEnabled`, the microSD log is on. Without `wifiAuthMode`, Wi-Fi is WPA/WPA2-Personal. Without `externalSensorsEnabled`, the value is derived from `e0Enabled`/`e1Enabled`, or else from `hasTwoBME`, and the file is rewritten.
 - **Firmware identity.** `firmwareTitle` and `firmwareVersion` are always taken from the firmware's built-in defaults, whatever earlier configurations contain.
 
 ### 8.4 ThingsBoard attributes
 
-- **Shared attributes** are requested at the start of every ThingsBoard session (up to 5 s wait): `baseIntervalSeconds`, `dataSendEvery`, `bmeCalibrationMode`, `connectionPriority`, `externalSensorsEnabled`, `e0Enabled`, `e1Enabled`, `hasTwoBME`, `loraEnabled`, `loraAppPort`, `loraDevEUI`, `loraAppEUI`, `loraAppKey`, `staticIP`. Values that differ from the running configuration are applied and saved immediately. Settings already used earlier in the cycle take effect at the next wake-up; `baseIntervalSeconds` already applies to the sleep that ends the current cycle.
-- **Client attributes** published in every session: `bmeCalibrationMode`, `connectionPriority`, `externalSensorsEnabled`, `baseIntervalSeconds`, `dataSendEvery`, `loraEnabled`, `loraAppPort`, `loraAppKey`, `loraDevEUI`, `loraAppEUI`, `staticIP`. The connection attributes listed in [section 6.2](#62-ethernet-and-wi-fi) are also published (Ethernet only), and the OTA library reports the current firmware title and version.
+- **Shared attributes** are requested at the start of every ThingsBoard session (up to 5 s wait): `baseIntervalSeconds`, `dataSendEvery`, `bmeCalibrationMode`, `connectionPriority`, `externalSensorsEnabled`, `sdLogEnabled` (since 0.0.18), `e0Enabled`, `e1Enabled`, `hasTwoBME`, `loraEnabled`, `loraAppPort`, `loraDevEUI`, `loraAppEUI`, `loraAppKey`, `staticIP`, plus `fw_title` and `fw_version` (the firmware assigned for OTA). Values that differ from the running configuration are applied and saved immediately. Settings already used earlier in the cycle take effect at the next wake-up. `baseIntervalSeconds` is ignored: the interval is fixed at 300 s.
+- **Client attributes** are published in one JSON message, only when they changed since the last publication (CRC kept in RTC memory; after any boot that is not a deep-sleep wake-up they are published once): `nodeId` (`SENNSE-XXXX`, since 0.0.16), `macAddress` and `ipAddress` of the interface used, `connectionType`, `bmeCalibrationMode`, `connectionPriority`, `externalSensorsEnabled`, `sdLogEnabled` (since 0.0.18), `baseIntervalSeconds`, `dataSendEvery`, `loraEnabled`, `loraAppPort`, `loraDevEUI`, `loraAppEUI`, `staticIP`, `firmwareVersion`. `wifiRSSI` is sent at every Wi-Fi session. The LoRaWAN AppKey is not published. From 0.0.13 to 0.0.15, sessions that skipped Ethernet reported `connectionType = Ethernet` with MAC `00:00:00:00:00:00` and IP `0.0.0.0` (the transport was set only by an event handler registered with the Ethernet driver), and the console showed `esp_eth_ioctl(356): ethernet driver handle can't be null`; since 0.0.16 each transport attempt sets it. When no OTA check runs, the device reports `current_fw_title`, `current_fw_version` and, if it runs the assigned version, `fw_state = UPDATED` (once per assignment).
 
 ### 8.5 Firmware identity and version 0.0.2
 
@@ -674,11 +690,12 @@ The identity reported to ThingsBoard and used for OTA is `firmwareTitle` = `SENN
 |---|---|
 | Mechanism | ThingsBoard client SDK 0.15.0, firmware API over MQTT |
 | When | After telemetry, in every Ethernet or Wi-Fi session. There is no OTA over LoRaWAN. |
-| Procedure | Requests the assigned firmware and subscribes to changes, then waits 5.5 s for an update to start. During a download the session stays open; the chunk size is `firmwarePacketSize` and the retry count `firmwareFailureRetries`. On success the device restarts. If MQTT disconnects during the download, the update is stopped. |
-| Acceptance rule (SDK) | An assignment is ignored when its title and version both equal the current ones (already up to date), or when its title differs from the current title. The comparison covers the length of the current title. |
+| Procedure | Runs only when the shared attributes carry a `fw_version` different from the running one (same `fw_title`), or when they did not arrive. Requests the assigned firmware and subscribes to changes, then waits 5.5 s for an update to start. During a download the session stays open; the chunk size is `firmwarePacketSize` and the retry count `firmwareFailureRetries`. On success the device restarts. If MQTT disconnects during the download, the update is stopped. |
+| Acceptance rule (SDK) | An assignment is ignored when its title and version both equal the current ones (already up to date), or when its title differs from the current title. Both comparisons cover only the length of the **current** string: an assigned version that begins with the running version (for example `0.0.14-test` while `0.0.14` runs) is taken as already installed, and the SDK reports `UPDATED` without downloading (seen on 29/11/2026). Choose versions in which no version is a prefix of another (for example not `0.0.1` and `0.0.14`). The firmware's own check (`firmwareUpdateOffered()`) compares whole strings, so it does start the OTA check in that case. |
 | Integrity | Checked by the SDK against the checksum and algorithm supplied by ThingsBoard. There is no signature verification, and the transport is not encrypted. |
-| Partitions | Default ESP32 table with two OTA application slots of 1,310,720 bytes each. The 0.0.2 image is 1,168,064 bytes. |
-| Validation | OTA has not been validated on the board for release 0.0.2, including the combination of the default 1024-byte MQTT buffer with 4096-byte chunks. |
+| Partitions | `partitions_sennse.csv` (from 28/11/2026): nvs 20 KB at 0x9000, otadata at 0xE000, two OTA application slots of 1,966,080 bytes (1920 KB) at 0x10000 and 0x1F0000, SPIFFS 128 KB at 0x3D0000, coredump 64 KB. The partition table can be changed only over USB. Until then the default table (two 1,310,720-byte slots, 1408 KB SPIFFS) was used; a board still on it cannot receive an image larger than 1,310,720 bytes over OTA. |
+| Assigned version wins | When ThingsBoard has a firmware assigned to the device (or its profile) and the running version differs, the device downloads the assigned one, also when the running image is newer (seen on 28/11/2026: 0.0.12 loaded over USB was replaced by the assigned 0.0.11 in the first session). Upload and assign a new release as an OTA package instead of loading it over USB, or update the assignment afterwards. |
+| Validation | Verified on the test board on 28-29/11/2026 from 0.0.2 to 0.0.15 (mock server `tools/mock_tb_ota.py` and a local ThingsBoard). Not validated for release 0.0.2, including the combination of the default 1024-byte MQTT buffer with 4096-byte chunks. |
 
 ### 8.7 Transition from "TEST" to "SENNSE"
 
@@ -692,16 +709,20 @@ The following limitations are known and are retained in release 0.0.2. **The sec
 
 ### Onboarding and the web interface
 
-- **Open access point.** `SENNSE_CNR_Setup` has no Wi-Fi password, and the SSID is the same on every device.
-- **Default web password.** The portal password is `sennse`. It is fixed in `src/core/onboarding.cpp` and identical on every device.
-- **Static authentication cookie.** After login the browser receives a fixed cookie (`auth=sennse_authenticated`), with no expiry attribute, no randomness and no binding to a session. Anyone who knows the value can bypass the password. The `/restart` endpoint requires no authentication.
-- **Credentials shown in the interface.** The configuration page fills the form with the stored Wi-Fi password, ThingsBoard token and LoRaWAN AppKey. They appear in the page source, and the token and AppKey are also shown in plain-text fields. The release firmware shows the portal only while no complete configuration is stored.
-- **No input validation beyond ranges.** The portal does not check that the LoRaWAN fields are hexadecimal. A configuration whose only transport is invalid makes the portal open again at the next start.
+Since 0.0.8 (portal rewritten on 28/11/2026; open network chosen by the project):
+
+- **Open access point, no login.** The access point `SENNSE-XXXX` (last two bytes of the MAC address) has no Wi-Fi password and the portal has no login. The portal runs only while no complete configuration is stored (first start, factory reset with the button held for 5 s, invalid configuration) and stops after 15 minutes without a connected device. While it runs, anyone within range can open it, and the radio link and HTTP are unencrypted: what is typed, including the Wi-Fi password (for WPA2-Enterprise, a personal account password), the device token and the LoRaWAN AppKey, can be captured by anyone in range without connecting. Configure nodes where nobody else is within Wi-Fi range. (Version 0.0.7, never deployed, used a WPA2 access point and a login with a shared password.)
+- **Credentials not shown.** The Wi-Fi password, the device token and the LoRaWAN AppKey are never sent back to the browser; an empty field keeps the stored value. SSID, server, EUIs and Enterprise identities are shown, HTML-escaped.
+- **Validation.** The node checks every value before saving (Wi-Fi password length, Enterprise username, static address, port ranges, hexadecimal LoRaWAN identifiers and key, CA certificate format) and saves nothing if any check fails.
+- **No restart endpoint.** After a successful save the node restarts by itself after 12 s; the former `/restart` endpoint is gone.
+- **Idle timeout.** With no device connected for 15 minutes, the portal stops and the node sleeps until the USER button is pressed (not in the recovery image built with `SENNSE_FORCE_ONBOARDING`).
+
+Before 0.0.7 the access point `SENNSE_CNR_Setup` had the same name on every node, the password `sennse` was fixed in the code, a fixed cookie (`auth=sennse_authenticated`) bypassed it, the stored credentials were sent back in the page, `/restart` needed no login and LoRaWAN values were not checked.
 
 ### Communication
 
 - **MQTT without TLS.** Telemetry, attributes, the device token and OTA images travel unencrypted over TCP.
-- **LoRaWAN credentials through ThingsBoard.** The firmware publishes DevEUI, AppEUI and **AppKey** as client attributes in every ThingsBoard session. It also accepts new values for them as shared attributes. Anyone with read access to the device in ThingsBoard, or to the unencrypted MQTT traffic, can obtain the AppKey; anyone who can set shared attributes can replace it.
+- **LoRaWAN credentials through ThingsBoard.** The firmware publishes DevEUI and AppEUI as client attributes; the AppKey is no longer published (since 0.0.5), but a value published by older firmware stays on the server until deleted there. The firmware still accepts new values for all three as shared attributes: anyone who can set shared attributes can replace the AppKey, and the unencrypted MQTT traffic exposes it when it is set this way.
 - **OTA.** No signature verification; the integrity check relies on the checksum supplied by the server.
 
 ### Storage of credentials
@@ -726,17 +747,17 @@ All credentials are stored in plain text in NVS, as a binary structure, and in `
   - The `VBAT_CTRL` write sets bit 7 to 0. The datasheet labels that bit RESERVED in one place and PG_MODE in another, and the firmware does not interpret it.
   - Charge voltage and current must be chosen for the installed cell.
 - **MAX17048 ModelGauge.**
-  - The default model is used; no custom model is loaded.
+  - The generic model is used; no custom model is loaded. RCOMP follows the board temperature (section 3.4).
   - `requestQuickStart()` restarts the SOC estimate from an instantaneous voltage and should be used only with a relaxed cell.
   - `requestPowerOnReset()` resets the device configuration and state, and its completion cannot be confirmed over I²C.
   - The STATUS alert flags are cleared by writing 0. The driver writes the other flags as 1, so that they are preserved.
   - Do not write reserved or undocumented addresses. The model TABLE needs an unlock procedure that is not implemented.
-- **Battery detection.** Inferred from VCELL > 2.0 V and not verified without a cell (section 5.6).
+- **Battery detection.** On external power with VCELL ≥ 4.10 V it relies on a CHG_DIS test repeated at most hourly (section 5.6): a change of cell in that state is seen with up to one hour of delay.
 
 ### Sensors
 
 - **`bmeCalibrationMode` has no effect** (section 4.4).
-- **BSEC2 operating mode.** BSEC2 is restarted at every wake-up and is not called at its 3 s sample rate between wake-ups (section 4.2). Its state is bound to the port, not to the module (section 4.3).
+- **BSEC2 operating mode.** BSEC2 runs in ULP mode (300 s) with a 64-bit RTC time base that survives power-on, OTA restarts and Bsec2's 32-bit overflow (section 4.2). Its state is bound to the port, not to the module (section 4.3).
 - **CO2-equivalent** is an estimate computed by BSEC2, not a direct CO2 measurement.
 
 ### Timing of the acquisition cycle and deep sleep
@@ -769,4 +790,4 @@ A dedicated configuration-recovery build is not part of the distribution. The re
 
 ### Fixed values in the code
 
-The NTP server (`pool.ntp.org`) and time offsets, the Ethernet host name (`SENNSE_CNR_TEST`), the access point name and address (`SENNSE_CNR_Setup`, 192.168.4.1), the portal password and cookie, the charge settings (4.20 V, 100 mA) and the queue capacity (5) are constants in the source code.
+The NTP server (`pool.ntp.org`) and time offsets, the Ethernet host name (`SENNSE_CNR_TEST`), the access point address (192.168.4.1; the name `SENNSE-XXXX` is derived from the Wi-Fi station MAC address and also appears in the boot banner and in the `nodeId` attribute), the portal timeout (15 min), the charge settings (4.20 V, 100 mA) and the queue capacity (5) are constants in the source code.

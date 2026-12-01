@@ -1,0 +1,254 @@
+diff -ruN a/src/app/application.cpp src/app/application.cpp
+--- a/src/app/application.cpp	2026-11-27 23:45:37
++++ b/src/app/application.cpp	2026-11-27 23:46:08
+@@ -3,6 +3,7 @@
+ #include <Arduino.h>
+ #include "esp_log.h"
+ #include "esp_sleep.h"
++#include "esp_timer.h"
+ #include "time.h"
+ 
+ #include "board_support.h"
+@@ -46,8 +47,7 @@
+ 
+ uint32_t baseIntervalSeconds()
+ {
+-    return deviceConfig.baseIntervalSeconds ? deviceConfig.baseIntervalSeconds
+-                                            : DEFAULT_CONFIG.baseIntervalSeconds;
++    return SAMPLE_INTERVAL_SECONDS;
+ }
+ 
+ [[noreturn]] void halt()
+@@ -102,6 +102,8 @@
+ 
+     // SPIFFS first, then the Preferences copy.
+     const bool loaded = loadConfig();
++    // The sample interval is fixed by the BSEC2 ULP mode, whatever was stored.
++    deviceConfig.baseIntervalSeconds = SAMPLE_INTERVAL_SECONDS;
+     const bool ready = loaded && deviceConfig.onboardingCompleted && isConfigValid();
+     Serial.println("========================================");
+     Serial.printf("SENNSE CNR | Firmware %s\n", deviceConfig.firmwareVersion);
+@@ -252,12 +254,17 @@
+         delay(1000);
+     }
+ 
++    // Wake-up to wake-up period = SAMPLE_INTERVAL_SECONDS (BSEC2 ULP timing):
++    // the time already spent awake in this cycle is subtracted.
+     const uint32_t wakeIntervalSeconds = baseIntervalSeconds();
+-    esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(wakeIntervalSeconds) * 1000000ULL);
++    const uint64_t periodUs = static_cast<uint64_t>(wakeIntervalSeconds) * 1000000ULL;
++    const uint64_t awakeUs = static_cast<uint64_t>(esp_timer_get_time());
++    const uint64_t sleepUs = awakeUs + 1000000ULL < periodUs ? periodUs - awakeUs : 1000000ULL;
++    esp_sleep_enable_timer_wakeup(sleepUs);
+     esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(PIN_RESET_BUTTON), 0);
+     PHASE_END(SleepPrepare);
+     Serial.printf("[SYSTEM] Entering deep sleep | wake in %u s | USER button enabled\n",
+-                  static_cast<unsigned int>(wakeIntervalSeconds));
++                  static_cast<unsigned int>(sleepUs / 1000000ULL));
+     PHASE_FINISH_CYCLE(wakeIntervalSeconds);
+     esp_deep_sleep_start();
+ }
+diff -ruN a/src/core/config.cpp src/core/config.cpp
+--- a/src/core/config.cpp	2026-11-27 23:45:37
++++ b/src/core/config.cpp	2026-11-27 23:46:00
+@@ -209,7 +209,7 @@
+     4096,    // firmwarePacketSize
+ 
+     // Timing defaults
+-    30, // baseIntervalSeconds (30 seconds)
++    SAMPLE_INTERVAL_SECONDS, // baseIntervalSeconds (fixed: BSEC2 ULP period)
+     2,  // dataSendEvery (every 2 base intervals)
+ 
+     // WPA2-Enterprise defaults
+diff -ruN a/src/core/onboarding.cpp src/core/onboarding.cpp
+--- a/src/core/onboarding.cpp	2026-11-27 23:45:37
++++ b/src/core/onboarding.cpp	2026-11-27 23:46:14
+@@ -329,15 +329,7 @@
+         deviceConfig.connectionPriority = (webServer.arg("connection_priority") == "1");
+     }
+ 
+-    // Timing configuration
+-    if (webServer.hasArg("sd_log_interval"))
+-    {
+-        int interval = webServer.arg("sd_log_interval").toInt();
+-        if (interval >= 15 && interval <= 3600)
+-        {
+-            deviceConfig.baseIntervalSeconds = static_cast<uint32_t>(interval);
+-        }
+-    }
++    // Timing configuration (the sample interval is fixed: SAMPLE_INTERVAL_SECONDS)
+     if (webServer.hasArg("data_send_every"))
+     {
+         int n = webServer.arg("data_send_every").toInt();
+@@ -592,13 +584,11 @@
+ 
+                       "<div class=\"section\">"
+                       "<h3>⏰ Timing Configuration</h3>"
+-                      "<label for=\"data_send_every\">Data Send Every (base intervals, TB & LoRa)</label>"
++                      "<p>Sample interval: 5 minutes (fixed by the gas sensor calibration).</p>"
++                      "<label for=\"data_send_every\">Data Send Every (samples, TB & LoRa)</label>"
+                       "<input type=\"number\" id=\"data_send_every\" name=\"data_send_every\" value=\"") +
+                   String(deviceConfig.dataSendEvery) + String("\" min=\"1\" max=\"1000\" placeholder=\"2\">"
+-                                                              "<label for=\"sd_log_interval\">Base Sample/Log Interval (seconds)</label>"
+-                                                              "<input type=\"number\" id=\"sd_log_interval\" name=\"sd_log_interval\" value=\"") +
+-                  String(deviceConfig.baseIntervalSeconds) + String("\" min=\"15\" max=\"3600\" placeholder=\"30\">"
+-                                                                    "</div>"
++                                                              "</div>"
+ 
+                                                                     "<button type=\"submit\">💾 Save ") +
+                   String("Configuration & Restart</button>") +
+diff -ruN a/src/core/sensors.cpp src/core/sensors.cpp
+--- a/src/core/sensors.cpp	2026-11-27 23:45:37
++++ b/src/core/sensors.cpp	2026-11-27 23:46:26
+@@ -22,6 +22,7 @@
+ #include "logging.h"
+ #include "preferences_utils.h"
+ #include "esp_sleep.h"
++#include "esp32/rtc.h"
+ 
+ static Bsec2 bme;  // Primary BME688 on 0x76 (BSEC2 instance #1)
+ static Bsec2 *bme0 = nullptr;
+@@ -40,9 +41,11 @@
+ static bool bsecStateDirty0 = false;
+ static bool bsecStateDirty2 = false;
+ 
+-// Bosch BSEC2 package configuration: BME688, 3.3 V, LP (3 s), 4-day calibration.
++// Bosch BSEC2 package configuration: BME688, 3.3 V, ULP (300 s), 4-day calibration.
++// ULP matches the deep-sleep cycle (SAMPLE_INTERVAL_SECONDS); the previous LP
++// configuration (3 s) needed a measurement every 3 s and never calibrated.
+ static const uint8_t bsecConfigBme688Lp33v4d[] = {
+-#include "config/bme688/bme688_sel_33v_3s_4d/bsec_selectivity.txt"
++#include "config/bme688/bme688_sel_33v_300s_4d/bsec_selectivity.txt"
+ };
+ static_assert(sizeof(bsecConfigBme688Lp33v4d) == BSEC_MAX_PROPERTY_BLOB_SIZE,
+               "Unexpected size for Bosch BME688 33V/3s/4d BSEC2 configuration");
+@@ -279,6 +282,28 @@
+     recordBsecOutputs(bmeOutput2, outputs, "BSEC-E1");
+ }
+ 
++// BSEC requires timestamps that keep increasing. Bsec2 uses millis() by
++// default, which restarts at 0 at every wake-up from deep sleep. The RTC timer
++// counts from power-on through deep sleep. The value wraps every 49.7 days;
++// BSEC then sees time go back once.
++static unsigned long bsecClockMs()
++{
++    return static_cast<unsigned long>(esp_rtc_get_time_us() / 1000ULL);
++}
++
++// I2C descriptors for the BME68x library (address only; same bus for all ports).
++static bme68xScommT bsecCommLow{};
++static bme68xScommT bsecCommHigh{};
++
++static bool beginBsec(Bsec2 &sensor, uint8_t address)
++{
++    bme68xScommT &comm = address == BME68X_I2C_ADDR_HIGH ? bsecCommHigh : bsecCommLow;
++    comm.i2c.wireobj = &Wire;
++    comm.i2c.i2cAddr = address;
++    return sensor.begin(BME68X_I2C_INTF, bme68xI2cRead, bme68xI2cWrite, bme68xDelayUs,
++                        &comm, bsecClockMs);
++}
++
+ static int64_t bsecTimeNs(Bsec2 &sensor)
+ {
+     return sensor.getTimeMs() * INT64_C(1000000);
+@@ -502,9 +527,7 @@
+         if (rtcSlot != nullptr)
+         {
+             rtcSlot->record = record;
+-            const uint32_t interval = deviceConfig.baseIntervalSeconds ? deviceConfig.baseIntervalSeconds
+-                                                                       : DEFAULT_CONFIG.baseIntervalSeconds;
+-            rtcSlot->secondsSinceNvsSave += interval;
++            rtcSlot->secondsSinceNvsSave += SAMPLE_INTERVAL_SECONDS;
+             if (rtcSlot->nvsUpToDateOnce && rtcSlot->secondsSinceNvsSave < BSEC_NVS_SAVE_PERIOD_S)
+             {
+                 SENNSE_DEBUG_PRINTF("[%s][RTC] State kept in RTC; NVS write in %lu s\n", label,
+@@ -677,7 +700,7 @@
+ 
+ static bool initializeFreshBsecState(Bsec2 &sensor, uint8_t address, const char *label)
+ {
+-    const bool beginOk = sensor.begin(address, Wire);
++    const bool beginOk = beginBsec(sensor, address);
+     const int8_t beginStatus = sensor.status;
+     if (!beginOk)
+     {
+@@ -699,7 +722,7 @@
+                                    const char *stateNamespace,
+                                    bool *sensorAvailable = nullptr)
+ {
+-    const bool beginOk = sensor.begin(address, Wire);
++    const bool beginOk = beginBsec(sensor, address);
+     if (sensorAvailable != nullptr)
+         *sensorAvailable = beginOk;
+     const int8_t bmeStatus = sensor.sensor.status;
+@@ -738,7 +761,7 @@
+         BSEC_OUTPUT_STABILIZATION_STATUS,
+     };
+     const bool subscriptionCallOk = sensor.updateSubscription(
+-        outputs, static_cast<uint8_t>(sizeof(outputs) / sizeof(outputs[0])), BSEC_SAMPLE_RATE_LP);
++        outputs, static_cast<uint8_t>(sizeof(outputs) / sizeof(outputs[0])), BSEC_SAMPLE_RATE_ULP);
+     const bool subscriptionOk = subscriptionCallOk && sensor.status == BSEC_OK;
+     if (!subscriptionOk)
+         Serial.printf("[SENSORS][%s] BSEC2 low-power subscription failed call=%s status=%d\n",
+@@ -791,8 +814,9 @@
+ static bool acquireBsecSample(Bsec2 &sensor, BmeOutputSample &sample,
+                               const char *slotLabel)
+ {
+-    constexpr uint32_t BSEC_LP_PERIOD_MS = 3000U;
+-    constexpr uint32_t ACQUISITION_TIMEOUT_MS = (2U * BSEC_LP_PERIOD_MS) + 1000U;
++    // A ULP measurement is requested at the first run() after wake-up; the
++    // heater profile takes a few seconds.
++    constexpr uint32_t ACQUISITION_TIMEOUT_MS = 15000U;
+     sample = {};
+     outputWindowStartNs = bsecTimeNs(sensor);
+     outputCollectionActive = true;
+@@ -819,10 +843,10 @@
+         }
+     }
+     outputCollectionActive = false;
+-    // TEMP diagnostic (BSEC calibration check, 27/11/2026).
+-    Serial.printf("[DIAG][%s] bsecTime=%lld ms status=%d co2=%.1f acc=%u stab=%.0f/%u\n", slotLabel,
+-                  static_cast<long long>(bsecTimeNs(sensor) / INT64_C(1000000)), sensor.status,
+-                  sample.co2Equivalent, sample.co2Accuracy, sample.stabilization, sample.stabilizationAccuracy);
++    // Calibration progress: CO2eq accuracy goes from 0 (uncalibrated) to 3.
++    Serial.printf("[SENSORS][%s] BSEC: CO2eq accuracy %u/3 | stabilization %.0f | status %d | time %lu s\n",
++                  slotLabel, sample.co2Accuracy, sample.stabilization, sensor.status,
++                  static_cast<unsigned long>(bsecTimeNs(sensor) / INT64_C(1000000000)));
+ 
+     if (!valid)
+     {
+diff -ruN a/src/core/tb_controls.cpp src/core/tb_controls.cpp
+--- a/src/core/tb_controls.cpp	2026-11-27 23:45:37
++++ b/src/core/tb_controls.cpp	2026-11-27 23:46:08
+@@ -21,13 +21,11 @@
+     bool configChanged = false;
+ 
+     // Process each attribute and update local config if different
+-    if (data.containsKey("baseIntervalSeconds")) {
+-        uint32_t val = data["baseIntervalSeconds"].as<uint32_t>();
+-        if (val >= 1 && val <= 86400 && val != deviceConfig.baseIntervalSeconds) {
+-            Serial.printf("  baseIntervalSeconds: %u -> %u\n", deviceConfig.baseIntervalSeconds, val);
+-            deviceConfig.baseIntervalSeconds = val;
+-            configChanged = true;
+-        }
++    if (data.containsKey("baseIntervalSeconds") &&
++        data["baseIntervalSeconds"].as<uint32_t>() != SAMPLE_INTERVAL_SECONDS) {
++        // Fixed by the BSEC2 ULP mode; a different server value is ignored.
++        Serial.printf("  baseIntervalSeconds ignored: fixed at %u s (BSEC2 ULP)\n",
++                      static_cast<unsigned>(SAMPLE_INTERVAL_SECONDS));
+     }
+ 
+     if (data.containsKey("dataSendEvery")) {
+diff -ruN a/src/include/config.h src/include/config.h
+--- a/src/include/config.h	2026-11-27 23:45:37
++++ b/src/include/config.h	2026-11-27 23:46:00
+@@ -12,6 +12,10 @@
+     WIFI_AUTH_MODE_TTLS = 2  // WPA2-Enterprise, EAP-TTLS (MSCHAPv2 inner method)
+ };
+ 
++// BSEC2 runs the BME688 in ultra-low-power (ULP) mode: one measurement every
++// 300 s. The wake-up cycle must match, so the sample interval is fixed.
++constexpr uint32_t SAMPLE_INTERVAL_SECONDS = 300U;
++
+ // Configuration structure
+ struct DeviceConfig
+ {

@@ -22,6 +22,7 @@
 #include "logging.h"
 #include "preferences_utils.h"
 #include "esp_sleep.h"
+#include "esp32/rtc.h"
 
 static Bsec2 bme;  // Primary BME688 on 0x76 (BSEC2 instance #1)
 static Bsec2 *bme0 = nullptr;
@@ -40,9 +41,11 @@ static bool bsecStateDirty1 = false;
 static bool bsecStateDirty0 = false;
 static bool bsecStateDirty2 = false;
 
-// Bosch BSEC2 package configuration: BME688, 3.3 V, LP (3 s), 4-day calibration.
+// Bosch BSEC2 package configuration: BME688, 3.3 V, ULP (300 s), 4-day calibration.
+// ULP matches the deep-sleep cycle (SAMPLE_INTERVAL_SECONDS); the previous LP
+// configuration (3 s) needed a measurement every 3 s and never calibrated.
 static const uint8_t bsecConfigBme688Lp33v4d[] = {
-#include "config/bme688/bme688_sel_33v_3s_4d/bsec_selectivity.txt"
+#include "config/bme688/bme688_sel_33v_300s_4d/bsec_selectivity.txt"
 };
 static_assert(sizeof(bsecConfigBme688Lp33v4d) == BSEC_MAX_PROPERTY_BLOB_SIZE,
               "Unexpected size for Bosch BME688 33V/3s/4d BSEC2 configuration");
@@ -279,6 +282,91 @@ static void bsecCallback2(const bme68xData, const bsecOutputs outputs, const Bse
     recordBsecOutputs(bmeOutput2, outputs, "BSEC-E1");
 }
 
+// BSEC requires timestamps that keep increasing. Bsec2 uses millis() by
+// default, which restarts at 0 at every wake-up from deep sleep. The RTC timer
+// counts through deep sleep but restarts at power-on, while a state restored
+// from NVS remembers the time of its last measurement and BSEC would not
+// measure again until the clock passes it. The clock value at each NVS save is
+// therefore stored next to the state, and after a power-on the clock resumes
+// from it (offset kept in RTC memory).
+//
+// After any boot that is not a deep-sleep wake-up the absolute RTC time is not
+// trusted either: ESP-IDF keeps the RTC time bookkeeping in RTC no-init memory,
+// and an OTA image with a different RTC memory layout reads it from the wrong
+// address (seen on 28/11/2026: 1.7e15 ms). The clock is then rebased to 0 at
+// boot (offset = -RTC time, modulo 2^64) and moved forward to the NVS value.
+// Saved clocks above BSEC_CLOCK_MAX_MS are rejected with their state: in
+// nanoseconds they would overflow BSEC's int64 timestamps.
+//
+// Bsec2 takes a 32-bit millis function and adds 0xFFFFFFFF ms for each
+// overflow it sees, but its overflow counter restarts at 0 with every boot.
+// The clock is therefore kept in 64 bits, handed to Bsec2 modulo 0xFFFFFFFF,
+// and after each begin() the counter is brought to the right value through
+// the public getTimeMs() (bsecPrimeOverflowCounter()). Without this, BSEC
+// would see time go back after 49.7 days and stop measuring.
+static constexpr char BSEC_NVS_CLOCK_KEY[] = "clock";
+static constexpr uint64_t BSEC_MILLIS_SPAN = 0xFFFFFFFFULL; // Bsec2's step per overflow
+static constexpr uint64_t BSEC_CLOCK_MAX_MS = 20ULL * 366ULL * 24ULL * 3600ULL * 1000ULL; // 20 years
+RTC_DATA_ATTR static uint64_t bsecClockOffsetMs = 0U;
+static bool bsecClockPriming = false;
+
+static uint64_t bsecRtcMs()
+{
+    return esp_rtc_get_time_us() / 1000ULL;
+}
+
+static uint64_t bsecClock64Ms()
+{
+    return bsecRtcMs() + bsecClockOffsetMs;
+}
+
+static unsigned long bsecClockMs()
+{
+    if (bsecClockPriming)
+        return static_cast<unsigned long>(BSEC_MILLIS_SPAN);
+    return static_cast<unsigned long>(bsecClock64Ms() % BSEC_MILLIS_SPAN);
+}
+
+// Each maximum-then-current pair makes Bsec2 count one overflow, so that its
+// getTimeMs() equals bsecClock64Ms().
+static void bsecPrimeOverflowCounter(Bsec2 &sensor)
+{
+    const uint64_t overflows = bsecClock64Ms() / BSEC_MILLIS_SPAN;
+    for (uint64_t i = 0; i < overflows; ++i)
+    {
+        bsecClockPriming = true;
+        (void)sensor.getTimeMs();
+        bsecClockPriming = false;
+        (void)sensor.getTimeMs();
+    }
+}
+
+// After a state restored from NVS: continue one sample interval after the
+// clock value of that save, so the next measurement is due now.
+static void bsecResumeClockAfter(uint64_t savedClockMs)
+{
+    const uint64_t resumeMs = savedClockMs + static_cast<uint64_t>(SAMPLE_INTERVAL_SECONDS) * 1000ULL;
+    const uint64_t nowMs = bsecClock64Ms();
+    if (resumeMs > nowMs)
+        bsecClockOffsetMs += resumeMs - nowMs;
+}
+
+// I2C descriptors for the BME68x library (address only; same bus for all ports).
+static bme68xScommT bsecCommLow{};
+static bme68xScommT bsecCommHigh{};
+
+static bool beginBsec(Bsec2 &sensor, uint8_t address)
+{
+    bme68xScommT &comm = address == BME68X_I2C_ADDR_HIGH ? bsecCommHigh : bsecCommLow;
+    comm.i2c.wireobj = &Wire;
+    comm.i2c.i2cAddr = address;
+    if (!sensor.begin(BME68X_I2C_INTF, bme68xI2cRead, bme68xI2cWrite, bme68xDelayUs,
+                      &comm, bsecClockMs))
+        return false;
+    bsecPrimeOverflowCounter(sensor);
+    return true;
+}
+
 static int64_t bsecTimeNs(Bsec2 &sensor)
 {
     return sensor.getTimeMs() * INT64_C(1000000);
@@ -375,6 +463,7 @@ static void logBsecSampleRejection(const char *label, const BmeOutputSample &sam
 
 static FuelGaugeReading latestFuelGauge;
 static ChargerReading latestCharger;
+static bool latestBatteryPresent = false;
 
 static float calculateDewPoint(float temperature, float humidity)
 {
@@ -416,6 +505,165 @@ static bool initializeExternalAmbientLight(const char *slotLabel, uint8_t addres
     return idsMatch;
 }
 
+// Two 2900 mAh cells in parallel need about 20 h at 300 mA, longer than the
+// BQ25186 safety timer allows (6 h factory default, 12 h maximum). When the
+// timer stops the charge, the charger reports "not charging" with input power
+// present, and stays there until charging is toggled: the automatic recharge
+// (100 mV below 4.20 V) does not resume it. Restart it in that case, at most
+// once an hour. The limit is just below the 4.20 V regulation voltage, because
+// the 12 h timer can expire in the constant-voltage phase (seen at 4.185 V,
+// resting at 4.17 V): a cell that finished normally reports "charge done", not
+// "not charging", and a restart of a full cell terminates again within minutes.
+static constexpr float CHARGE_RESTART_BELOW_VOLTS = 4.18f;
+static constexpr float CHARGE_RESTART_MIN_VOLTS = 2.5f; // below: no cell or dead cell
+static constexpr uint64_t CHARGE_RESTART_MIN_INTERVAL_MS = 3600ULL * 1000ULL;
+RTC_DATA_ATTR static bool chargeRestartDone = false;
+RTC_DATA_ATTR static uint64_t lastChargeRestartMs = 0U;
+
+static void restartStalledCharge(const ChargerReading &chargerReading,
+                                 const FuelGaugeReading &fuelGaugeReading)
+{
+    if ((chargerReading.status1 & BQ25186::STAT1_SAFETY_TMR_FAULT_MASK) != 0U)
+        Serial.println("[POWER] Charger: safety timer expired");
+
+    const bool thermistorNormal =
+        (chargerReading.status0 & BQ25186::STAT0_TS_OPEN_MASK) == 0U &&
+        (chargerReading.status1 & BQ25186::STAT1_TS_STAT_MASK) == 0U;
+    const bool stalled =
+        chargerReading.inputPowerGood && thermistorNormal &&
+        chargerReading.chargeState == static_cast<uint8_t>(BQ25186::ChargeStatus::NotCharging) &&
+        fuelGaugeReading.valid &&
+        fuelGaugeReading.voltage > CHARGE_RESTART_MIN_VOLTS &&
+        fuelGaugeReading.voltage < CHARGE_RESTART_BELOW_VOLTS;
+    if (!stalled)
+        return;
+
+    const uint64_t nowMs = bsecRtcMs();
+    if (chargeRestartDone && nowMs - lastChargeRestartMs < CHARGE_RESTART_MIN_INTERVAL_MS)
+        return;
+
+    const bool restarted = charger.setChargingEnabled(false) && charger.setChargingEnabled(true);
+    chargeRestartDone = true;
+    lastChargeRestartMs = nowMs;
+    Serial.printf("[POWER] Charger: not charging at %.3f V with external power "
+                  "(STAT0 0x%02X, STAT1 0x%02X); restart %s\n",
+                  fuelGaugeReading.voltage, static_cast<unsigned>(chargerReading.status0),
+                  static_cast<unsigned>(chargerReading.status1), restarted ? "sent" : "FAILED");
+}
+
+// Battery presence. Without a cell, the BQ25186 holds BAT at the 4.20 V
+// regulation voltage while external power is present, and the MAX17048 (powered
+// from BAT) reads it as a full battery. A cell is told apart by disabling
+// charging for a moment: with a cell the gauge keeps reading the cell voltage;
+// without one BAT collapses in about 0.5 s and the gauge stops answering
+// (measured on four boards, tools/battery_probe/). The test runs only when the
+// reading is ambiguous (external power and a voltage at the top of the charge
+// curve) and at most once an hour, because toggling CHG_DIS also restarts the
+// charger safety timer. Below that voltage, or on battery power, a gauge
+// reading means a cell is there.
+static constexpr float BATTERY_AMBIGUOUS_FROM_VOLTS = 4.10f;
+static constexpr uint32_t BATTERY_TEST_WINDOW_MS = 1500U;
+static constexpr uint32_t BATTERY_TEST_POLL_MS = 50U;
+static constexpr uint32_t BATTERY_TEST_GAUGE_RECOVERY_MS = 600U;
+static constexpr uint64_t BATTERY_TEST_MIN_INTERVAL_MS = 3600ULL * 1000ULL;
+RTC_DATA_ATTR static bool batteryTestDone = false;
+RTC_DATA_ATTR static bool batteryTestFoundCell = false;
+RTC_DATA_ATTR static uint64_t lastBatteryTestMs = 0U;
+
+/** @return true when a cell keeps the gauge powered with charging disabled. */
+static bool runBatteryPresenceTest()
+{
+    if (!charger.setChargingEnabled(false))
+    {
+        Serial.println("[POWER] Battery presence test: charger I2C FAILED; cell assumed present");
+        return true;
+    }
+    bool cell = true;
+    float minVolts = 9.0f;
+    const uint32_t startMs = millis();
+    while (millis() - startMs < BATTERY_TEST_WINDOW_MS)
+    {
+        delay(BATTERY_TEST_POLL_MS);
+        float volts = 0.0f;
+        if (!fuelGauge.readVoltageVolts(volts) || volts < CHARGE_RESTART_MIN_VOLTS)
+        {
+            cell = false;
+            break;
+        }
+        if (volts < minVolts)
+            minVolts = volts;
+    }
+    const uint32_t elapsedMs = millis() - startMs;
+    const bool enabled = charger.setChargingEnabled(true);
+    // Without a cell the gauge restarts from power-on: let it answer again.
+    if (!cell)
+        delay(BATTERY_TEST_GAUGE_RECOVERY_MS);
+    if (cell)
+        Serial.printf("[POWER] Battery presence test: cell present (%.3f V with charging disabled)",
+                      minVolts);
+    else
+        Serial.printf("[POWER] Battery presence test: NO cell (gauge lost BAT after %lu ms)",
+                      static_cast<unsigned long>(elapsedMs));
+    Serial.printf(" | charging re-enabled: %s\n", enabled ? "OK" : "FAILED");
+    return cell;
+}
+
+static bool batteryPresent(const ChargerReading &chargerReading, const FuelGaugeReading &fuelGaugeReading)
+{
+    if (!fuelGaugeReading.valid || fuelGaugeReading.voltage < CHARGE_RESTART_MIN_VOLTS)
+        return false;
+    const bool ambiguous = chargerReading.valid && chargerReading.inputPowerGood &&
+                           fuelGaugeReading.voltage >= BATTERY_AMBIGUOUS_FROM_VOLTS;
+    if (!ambiguous)
+        return true;
+    const uint64_t nowMs = bsecRtcMs();
+    if (!batteryTestDone || nowMs - lastBatteryTestMs >= BATTERY_TEST_MIN_INTERVAL_MS)
+    {
+        batteryTestFoundCell = runBatteryPresenceTest();
+        batteryTestDone = true;
+        lastBatteryTestMs = nowMs;
+    }
+    return batteryTestFoundCell;
+}
+
+// The factory safety timer is 6 h; use the 12 h maximum. Written only when it
+// differs, so a timer already running is not touched at every wake-up.
+static void configureChargerSafetyTimer()
+{
+    Bq25186Configuration configuration;
+    if (!charger.readConfiguration(configuration))
+        return;
+    if (configuration.safetyTimer == BQ25186::SafetyTimer::Hours12)
+        return;
+    const bool ok = charger.setSafetyTimer(BQ25186::SafetyTimer::Hours12);
+    Serial.printf("[POWER] Charger safety timer set to 12 h: %s\n", ok ? "OK" : "FAILED");
+}
+
+// MAX17048 model temperature compensation (datasheet formula, values of the
+// generic model): RCOMP = RCOMP0 + (T - 20) * TempCoUp above 20 C, or
+// RCOMP0 + (T - 20) * TempCoDown below. The board temperature (BME688) stands
+// in for the cell temperature. Applied to the readings of the next cycles.
+static constexpr float GAUGE_RCOMP0 = 151.0f; // 0x97, chip default
+static constexpr float GAUGE_TEMPCO_UP = -0.5f;
+static constexpr float GAUGE_TEMPCO_DOWN = -5.0f;
+
+static void compensateFuelGaugeTemperature(float temperatureC)
+{
+    if (!isfinite(temperatureC) || temperatureC < -40.0f || temperatureC > 85.0f)
+        return;
+    const float delta = temperatureC - 20.0f;
+    float rcomp = GAUGE_RCOMP0 + delta * (delta > 0.0f ? GAUGE_TEMPCO_UP : GAUGE_TEMPCO_DOWN);
+    rcomp = constrain(rcomp, 0.0f, 255.0f);
+    const uint8_t value = static_cast<uint8_t>(lroundf(rcomp));
+    bool changed = false;
+    const bool ok = fuelGauge.setRcomp(value, changed);
+    if (!ok)
+        Serial.println("[POWER] Fuel gauge RCOMP update: FAILED");
+    else if (changed)
+        Serial.printf("[POWER] Fuel gauge RCOMP set to 0x%02X for %.1f C\n",
+                      static_cast<unsigned>(value), temperatureC);
+}
+
 static void updatePowerReadings()
 {
     FuelGaugeReading fuelGaugeReading;
@@ -433,6 +681,9 @@ static void updatePowerReadings()
     if (chargerRead && chargerReading.deferredFlags != 0U)
         Serial.printf("[POWER] Deferred BQ25186 read-to-clear flags: 0x%02X\n",
                       static_cast<unsigned>(chargerReading.deferredFlags));
+    if (chargerRead)
+        restartStalledCharge(chargerReading, fuelGaugeReading);
+    latestBatteryPresent = batteryPresent(chargerReading, fuelGaugeReading);
 
     latestFuelGauge = fuelGaugeReading;
     latestCharger = chargerReading;
@@ -502,9 +753,7 @@ void saveBsecConfig()
         if (rtcSlot != nullptr)
         {
             rtcSlot->record = record;
-            const uint32_t interval = deviceConfig.baseIntervalSeconds ? deviceConfig.baseIntervalSeconds
-                                                                       : DEFAULT_CONFIG.baseIntervalSeconds;
-            rtcSlot->secondsSinceNvsSave += interval;
+            rtcSlot->secondsSinceNvsSave += SAMPLE_INTERVAL_SECONDS;
             if (rtcSlot->nvsUpToDateOnce && rtcSlot->secondsSinceNvsSave < BSEC_NVS_SAVE_PERIOD_S)
             {
                 SENNSE_DEBUG_PRINTF("[%s][RTC] State kept in RTC; NVS write in %lu s\n", label,
@@ -522,6 +771,7 @@ void saveBsecConfig()
             return;
         }
         const size_t written = statePrefs.putBytes(BSEC_NVS_STATE_KEY, &record, sizeof(record));
+        statePrefs.putULong64(BSEC_NVS_CLOCK_KEY, bsecClock64Ms());
         statePrefs.end();
         if (written != sizeof(record))
         {
@@ -579,7 +829,7 @@ static BsecStateLoadResult loadBsecState(Bsec2 &sensor, uint8_t address,
         {
             if (sensor.setState(rtcSlot->record.state) && sensor.status == BSEC_OK)
             {
-                SENNSE_DEBUG_PRINTF("[%s][RTC] State restored from RTC memory\n", label);
+                Serial.printf("[%s] State restored from RTC\n", label);
                 return BsecStateLoadResult::RESTORED;
             }
             Serial.printf("[%s][RTC] setState FAILED BSEC=%d; trying the NVS copy\n", label, sensor.status);
@@ -635,7 +885,15 @@ static BsecStateLoadResult loadBsecState(Bsec2 &sensor, uint8_t address,
 
     BsecNvsStateRecord record{};
     const size_t readSize = statePrefs.getBytes(BSEC_NVS_STATE_KEY, &record, sizeof(record));
+    // 0 for records saved before the clock was stored (27/11/2026).
+    const uint64_t savedClockMs = statePrefs.getULong64(BSEC_NVS_CLOCK_KEY, 0U);
     statePrefs.end();
+    if (savedClockMs > BSEC_CLOCK_MAX_MS)
+    {
+        Serial.printf("[%s][NVS] LOAD rejected: saved BSEC clock %llu s is not plausible; using fresh BSEC2 state\n",
+                      label, static_cast<unsigned long long>(savedClockMs / 1000ULL));
+        return BsecStateLoadResult::INVALID_RECORD;
+    }
     if (readSize != sizeof(record))
     {
         Serial.printf("[%s][NVS] LOAD rejected BSEC=NOT_CALLED NVS=ERROR reason=READ_SIZE bytes=%u expected=%u; using fresh BSEC2 state\n",
@@ -668,6 +926,9 @@ static BsecStateLoadResult loadBsecState(Bsec2 &sensor, uint8_t address,
 
     if (rtcSlot != nullptr)
         rtcSlot->nvsUpToDateOnce = true;
+    bsecResumeClockAfter(savedClockMs);
+    Serial.printf("[%s] State restored from NVS (BSEC time resumes at %lu s)\n", label,
+                  static_cast<unsigned long>(bsecClock64Ms() / 1000ULL));
     SENNSE_DEBUG_PRINTF("[%s][NVS] State restored bytes=%u addr=0x%02X configCRC=%08lX\n",
                         label, static_cast<unsigned int>(record.stateSize), address,
                         static_cast<unsigned long>(record.configurationCrc));
@@ -676,7 +937,7 @@ static BsecStateLoadResult loadBsecState(Bsec2 &sensor, uint8_t address,
 
 static bool initializeFreshBsecState(Bsec2 &sensor, uint8_t address, const char *label)
 {
-    const bool beginOk = sensor.begin(address, Wire);
+    const bool beginOk = beginBsec(sensor, address);
     const int8_t beginStatus = sensor.status;
     if (!beginOk)
     {
@@ -698,7 +959,7 @@ static bool initializeBsecInstance(Bsec2 &sensor, uint8_t address,
                                    const char *stateNamespace,
                                    bool *sensorAvailable = nullptr)
 {
-    const bool beginOk = sensor.begin(address, Wire);
+    const bool beginOk = beginBsec(sensor, address);
     if (sensorAvailable != nullptr)
         *sensorAvailable = beginOk;
     const int8_t bmeStatus = sensor.sensor.status;
@@ -737,7 +998,7 @@ static bool initializeBsecInstance(Bsec2 &sensor, uint8_t address,
         BSEC_OUTPUT_STABILIZATION_STATUS,
     };
     const bool subscriptionCallOk = sensor.updateSubscription(
-        outputs, static_cast<uint8_t>(sizeof(outputs) / sizeof(outputs[0])), BSEC_SAMPLE_RATE_LP);
+        outputs, static_cast<uint8_t>(sizeof(outputs) / sizeof(outputs[0])), BSEC_SAMPLE_RATE_ULP);
     const bool subscriptionOk = subscriptionCallOk && sensor.status == BSEC_OK;
     if (!subscriptionOk)
         Serial.printf("[SENSORS][%s] BSEC2 low-power subscription failed call=%s status=%d\n",
@@ -790,8 +1051,9 @@ static bool isValidBsecSample(const BmeOutputSample &sample, int64_t windowStart
 static bool acquireBsecSample(Bsec2 &sensor, BmeOutputSample &sample,
                               const char *slotLabel)
 {
-    constexpr uint32_t BSEC_LP_PERIOD_MS = 3000U;
-    constexpr uint32_t ACQUISITION_TIMEOUT_MS = (2U * BSEC_LP_PERIOD_MS) + 1000U;
+    // A ULP measurement is requested at the first run() after wake-up; the
+    // heater profile takes a few seconds.
+    constexpr uint32_t ACQUISITION_TIMEOUT_MS = 15000U;
     sample = {};
     outputWindowStartNs = bsecTimeNs(sensor);
     outputCollectionActive = true;
@@ -818,6 +1080,10 @@ static bool acquireBsecSample(Bsec2 &sensor, BmeOutputSample &sample,
         }
     }
     outputCollectionActive = false;
+    // Calibration progress: CO2eq accuracy goes from 0 (uncalibrated) to 3.
+    Serial.printf("[SENSORS][%s] BSEC: CO2eq accuracy %u/3 | stabilization %.0f | status %d | time %lu s\n",
+                  slotLabel, sample.co2Accuracy, sample.stabilization, sensor.status,
+                  static_cast<unsigned long>(bsecTimeNs(sensor) / INT64_C(1000000000)));
 
     if (!valid)
     {
@@ -941,8 +1207,40 @@ static bool acquireExternalSlot(bool enabled, ExternalSensorPorts::Port port,
     return cleanupOk;
 }
 
+PortalPowerStatus readPortalPowerStatus()
+{
+    // Read-only: neither driver needs begin() for these registers.
+    PortalPowerStatus status;
+    FuelGaugeReading gauge;
+    if (fuelGauge.read(gauge) && gauge.valid && gauge.voltage > 2.0f)
+    {
+        float soc = NAN;
+        status.batteryValid = normalizeBatterySoc(gauge.stateOfCharge, soc);
+        status.stateOfChargePercent = soc;
+        status.voltage = gauge.voltage;
+    }
+    ChargerReading charger_;
+    if (charger.read(charger_, false) && charger_.valid)
+    {
+        status.chargerValid = true;
+        status.externalPower = charger_.inputPowerGood;
+        status.charging = charger_.chargeState == static_cast<uint8_t>(BQ25186::ChargeStatus::ConstantCurrent) ||
+                          charger_.chargeState == static_cast<uint8_t>(BQ25186::ChargeStatus::ConstantVoltage);
+    }
+    return status;
+}
+
 void sensorSetup()
 {
+    // RTC memory survives a software restart (OTA, portal, crash), but a new
+    // image may place its variables elsewhere: trust it only after a
+    // deep-sleep wake-up. (The BSEC state slots have their own check.)
+    if (!bsecRtcCacheUsable())
+    {
+        bsecClockOffsetMs = 0ULL - bsecRtcMs(); // BSEC clock restarts at 0 (see bsecClockMs())
+        chargeRestartDone = false;
+        lastChargeRestartMs = 0U;
+    }
     sensorsInitializationOk = true;
     ambientLightInitialized = false;
     externalAmbientLightInitialized = false;
@@ -959,13 +1257,18 @@ void sensorSetup()
         sensorsInitializationOk = false;
         Serial.println("[POWER] Fuel gauge: FAILED");
     }
-    // 4.20 V, 300 mA fast charge: about 0.1C for a 2900 mAh 18650 cell
-    // (MOTOMA LCR18650). 100 mA could not keep up with the board's load.
-    // The BQ25186 input limit (500 mA, chip default) is shared with the load.
+    // 4.20 V, 300 mA fast charge for two MOTOMA LCR18650 cells (2900 mAh each)
+    // in parallel: about 0.05C per cell. 100 mA could not keep up with the
+    // board's load. The BQ25186 input limit (500 mA, chip default) is shared
+    // with the load.
     if (!charger.begin(4200U, 300U))
     {
         sensorsInitializationOk = false;
         Serial.println("[POWER] Charger: FAILED");
+    }
+    else
+    {
+        configureChargerSafetyTimer();
     }
     updatePowerReadings();
     Serial.printf("[SENSORS] External sensors: %s\n",
@@ -1142,17 +1445,20 @@ Data sensorRead()
     else
         Serial.println("[SENSORS] Brightness: no valid light sensor");
 
+    if (data.environmentalValid)
+        compensateFuelGaugeTemperature(data.temperature);
     updatePowerReadings();
     float normalizedSoc = NAN;
     data.fuelGaugeValid = latestFuelGauge.valid;
-    data.batterySocValid = data.fuelGaugeValid &&
+    data.batteryPresent = latestBatteryPresent;
+    // Without a cell the gauge measures the charger output: voltage, SOC and
+    // rate describe no battery and are sent as 0.
+    const bool cellReading = data.fuelGaugeValid && data.batteryPresent;
+    data.batterySocValid = cellReading &&
                            normalizeBatterySoc(latestFuelGauge.stateOfCharge, normalizedSoc);
-    data.batteryVoltage = data.fuelGaugeValid ? latestFuelGauge.voltage : NAN;
-    data.batteryPresent = latestFuelGauge.valid && latestFuelGauge.voltage > 2.0f;
+    data.batteryVoltage = cellReading ? latestFuelGauge.voltage : NAN;
     data.batteryStateOfCharge = data.batterySocValid ? normalizedSoc : NAN;
-    data.batteryRatePercentPerHour = data.fuelGaugeValid
-                                         ? latestFuelGauge.ratePercentPerHour
-                                         : NAN;
+    data.batteryRatePercentPerHour = cellReading ? latestFuelGauge.ratePercentPerHour : NAN;
     data.chargerValid = latestCharger.valid;
     if (data.chargerValid)
     {

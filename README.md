@@ -2,6 +2,8 @@
 
 SENNSE is a battery-capable environmental monitoring node built on an ESP32-WROOM-32E mainboard. It wakes from deep sleep at a fixed interval, measures temperature, relative humidity, pressure, CO2-equivalent and illuminance, records every measurement on a microSD card and delivers the data to a ThingsBoard server over Ethernet or Wi-Fi, or through a LoRaWAN network.
 
+The printed circuit boards of the second generation of SENNSE were designed in collaboration with HWA SRL.
+
 This README covers building, flashing, configuring and operating the firmware. For the firmware's internals (architecture, driver APIs, data formats, configuration details and known limitations), see [TECHNICAL_REFERENCE.md](TECHNICAL_REFERENCE.md). For the reproducible build environment, see [docs/build/](docs/build/BUILD.md).
 
 > **Validation status.** The build of this release has been verified (see [docs/build/BUILD-VERIFICATION.md](docs/build/BUILD-VERIFICATION.md)). The operating procedures in this README describe the behavior implemented in the source code. Unless stated otherwise, they have not been validated on the board as part of this release.
@@ -28,7 +30,7 @@ This README covers building, flashing, configuring and operating the firmware. F
 **Software functions**
 
 - One acquisition per wake-up, followed by deep sleep. Every peripheral is powered only while it is in use.
-- Every acquisition is appended to monthly CSV files on the microSD card, with a delivery log.
+- Every acquisition is appended to monthly CSV files on the microSD card, with a delivery log. The history can be turned off in the setup portal or with the `sdLogEnabled` shared attribute (since 0.0.18).
 - A persistent transmission queue in NVS holds up to five valid samples (FIFO).
 - Transmission at a configurable multiple of the acquisition interval. Ethernet is always tried first, then Wi-Fi and LoRaWAN in a configurable order.
 - ThingsBoard over MQTT: telemetry, device attributes, shared-attribute configuration and over-the-air (OTA) firmware updates.
@@ -82,7 +84,7 @@ To reproduce the exact verified environment (Python 3.11.7, PlatformIO Core 6.2.
 pio run -e esp32_wroom
 ```
 
-The output is in `.pio/build/esp32_wroom/`. A successful build reports about 62,860 bytes of RAM and 1,161,345 bytes of flash.
+The output is in `.pio/build/esp32_wroom/`. Version 0.0.8 uses about 1,333,300 bytes of flash (67.8 % of a 1920 KB OTA slot).
 
 ## Flashing the firmware
 
@@ -93,6 +95,10 @@ pio run -e esp32_wroom -t upload
 ```
 
 PlatformIO selects the serial port automatically. When more than one port is present, add `--upload-port COMx`. The upload writes the bootloader, the partition table and the application. It does not change the configuration stored on the device.
+
+> **Partition table (from 28/11/2026).** The project uses `partitions_sennse.csv`: two OTA slots of 1920 KB and a 128 KB SPIFFS (the default table had 1280 KB slots and 1408 KB of SPIFFS). A board still on the default table must be updated **once over USB** with the command above; OTA cannot change the partition table. The NVS partition does not move, so the configuration, the BSEC2 states and the queue are kept; SPIFFS is reformatted at the first start and `/config.json` is rewritten from the NVS copy. After this USB update, OTA works as before.
+>
+> If the upload stops at `Failed to connect to ESP32: No serial data received`, disconnect USB **and** the battery for about 10 seconds, reconnect and retry.
 
 ## SPIFFS image
 
@@ -119,28 +125,31 @@ On a new device, uploading the SPIFFS image is optional. If the partition does n
 2. Without a valid configuration, the device starts the configuration portal (see [Onboarding](#onboarding)) instead of the measurement cycle.
 3. After the configuration is saved, the device restarts and runs one acquisition cycle per wake-up.
 
-At every wake-up the console prints the wake cause and the firmware identity:
+At every wake-up the console prints the wake cause, the node identifier and the firmware version:
 
 ```text
 [BOOT] Wake cause: POWER_ON_OR_RESET
 ========================================
-SENNSE CNR | Firmware 0.0.2
+SENNSE CNR | SENNSE-3734 | Firmware 0.0.18
 ========================================
 [BOOT] Configuration: OK
 ```
+
+`SENNSE-XXXX` (the last four hexadecimal digits of the Wi-Fi MAC address) tells nodes apart: it is also the name of the setup portal network and the `nodeId` attribute on ThingsBoard. Label each board with it.
 
 ## Onboarding
 
 The configuration portal starts automatically when no complete configuration is stored.
 
-1. Connect a phone or computer to the **open** Wi-Fi network `SENNSE_CNR_Setup`.
-2. Open `http://192.168.4.1`. Most devices open it automatically, because the access point redirects all DNS queries to the portal.
-3. Log in with the setup password `sennse`.
-4. Fill in the form and select **Save**. The device stores the configuration. The confirmation page then restarts it after a ten-second countdown, by requesting `/restart`. If the page is closed before the countdown ends, the device stays in the portal: restart it by removing and restoring power.
+1. Connect a phone or computer to the open Wi-Fi network `SENNSE-XXXX`, where `XXXX` are the last four hexadecimal digits of the node's MAC address.
+2. The setup page usually opens by itself (captive portal). Otherwise open `http://192.168.4.1`. There is no login.
+3. Fill in the form and select **Save and restart**. The node checks every value; if something is wrong, the page shows what to correct and nothing is saved. Otherwise the confirmation page summarizes the settings and the node restarts after 12 seconds by itself.
 
-A configuration is accepted as complete when ThingsBoard is configured (server, token and port), when LoRaWAN is enabled with valid credentials, or both. If neither is the case, the device opens the portal again at the next start.
+The Wi-Fi password, the device token and the LoRaWAN AppKey are never shown again: leave their fields empty to keep the stored values.
 
-> The access point has no password, and the setup password is the same on every device. Anyone within Wi-Fi range while the portal is active can open it. Configure the device in a controlled environment; see *Known limitations and security considerations* in [TECHNICAL_REFERENCE.md](TECHNICAL_REFERENCE.md).
+A configuration is accepted as complete when the SENNSE platform is configured (server, token and port), when LoRaWAN is enabled with valid credentials, or both. Wi-Fi is optional for a node that uses Ethernet only. If no device uses the portal for 15 minutes, the node switches the access point off and sleeps until the USER button is pressed, which opens the portal again.
+
+> The setup network is open and the portal has no password: while it is active, anyone within Wi-Fi range can open it, and what is typed (including the Wi-Fi password and the device token) travels unencrypted over the air. Configure nodes where nobody else is within Wi-Fi range. See *Known limitations and security considerations* in [TECHNICAL_REFERENCE.md](TECHNICAL_REFERENCE.md).
 
 ## Configuration
 
@@ -148,28 +157,30 @@ A configuration is accepted as complete when ThingsBoard is configured (server, 
 
 | Portal field | Notes |
 |---|---|
-| WiFi Network Name (SSID) | Up to 31 characters |
-| WiFi Password | Up to 63 characters. For WPA2-Enterprise, the account password. |
-| Security | *WPA/WPA2 Personal* (default), *WPA2 Enterprise: PEAP / MSCHAPv2* or *WPA2 Enterprise: TTLS / MSCHAPv2*. Institutional networks such as eduroam usually require PEAP. |
-| Enterprise username | Account name, up to 64 characters (Enterprise only) |
-| Enterprise outer identity (optional) | Anonymous identity sent in clear, e.g. `anonymous@domain`. Empty = username. |
-| RADIUS server CA certificate (optional) | PEM certificate of the authority that signed the RADIUS server certificate (ask the network administrators). Without it, the server is not verified. Leave the field empty to keep the installed certificate; tick *Remove* to delete it. |
-| Static IP Address (optional) | Leave empty for DHCP. A static address applies to **Wi-Fi only**. The firmware assumes a /24 subnet, gateway `x.x.x.1` and DNS servers 1.1.1.1 and 1.0.0.1. It also tries to detect an address conflict by ping, and may then choose another address in the subnet. |
+| Networks in range | 2.4 GHz networks found by the node, strongest first, with security type and signal. Tap one to fill in the name; *Search again* repeats the scan. |
+| Network name (SSID) | Up to 31 characters. Optional for a node that uses Ethernet only. |
+| Security | *WPA/WPA2 Personal* (default), *WPA2 Enterprise (PEAP)* or *WPA2 Enterprise (TTLS)*, both with MSCHAPv2. Institutional networks such as eduroam usually require PEAP. |
+| Username, Outer identity | Enterprise only. Account name, up to 64 characters; the outer (anonymous) identity is optional, empty = username. |
+| Password | 8 to 63 characters for WPA2 Personal; for Enterprise, the account password. Never shown again: empty keeps the stored password. |
+| Server certificate (Enterprise) | PEM certificate of the authority that signed the RADIUS server certificate (ask the network administrators). Without it, the server is not verified. Empty keeps the installed certificate; *Remove* deletes it. |
+| IP address | *Automatic (DHCP)* or *Static*. A static address applies to **Wi-Fi only**; the firmware assumes a /24 subnet, gateway `x.x.x.1` and DNS servers 1.1.1.1 and 1.0.0.1. |
 
 Wi-Fi is used only for transmission and is switched off afterwards.
 
 ### Ethernet
 
-Ethernet needs no configuration. At every transmission the PHY is powered, an address is obtained by DHCP (10-second limit) and the PHY is powered off again. The Ethernet host name is `SENNSE_CNR_TEST`. Ethernet always uses ThingsBoard, so a ThingsBoard configuration is needed for Ethernet delivery.
+Ethernet needs no configuration. At every transmission the PHY is powered, an address is obtained by DHCP (10-second limit) and the PHY is powered off again. When no cable is detected, the following transmissions skip Ethernet and the node checks it again about once an hour, so a cable plugged in later is used within an hour (or at once after a restart). The Ethernet host name is `SENNSE_CNR_TEST`. Ethernet always uses ThingsBoard, so a ThingsBoard configuration is needed for Ethernet delivery.
 
-### ThingsBoard
+### SENNSE platform
+
+The portal calls the data platform *SENNSE platform*; it is a ThingsBoard server reached over MQTT.
 
 | Portal field | Default | Notes |
 |---|---|---|
-| Device Token | empty | ThingsBoard device access token, up to 31 characters |
-| Server Address | empty | Host name or IP address, up to 63 characters |
-| Server Port | 1884 | MQTT port of your server (plain MQTT, without TLS) |
-| Max Message Size (bytes) | 1024 | MQTT buffer size |
+| Server | empty | Host name or IP address, up to 63 characters |
+| Port | 1884 | MQTT port of the server (plain MQTT, without TLS), 1 to 65535 |
+| Device token | empty | Access token of the device on the platform, up to 31 characters. Never shown again: empty keeps the stored token. |
+| Maximum message size (Advanced) | 1024 | MQTT buffer size, 512 to 8192 bytes |
 
 The device sends telemetry to the device identified by the token. During each session it also reads its configuration from ThingsBoard shared attributes and checks for an OTA firmware assignment (see [TECHNICAL_REFERENCE.md](TECHNICAL_REFERENCE.md)).
 
@@ -177,11 +188,11 @@ The device sends telemetry to the device identified by the token. During each se
 
 | Portal field | Default | Notes |
 |---|---|---|
-| Enable LoRa fallback | off | Enables LoRaWAN as a transport |
-| DevEUI | empty | 16 hexadecimal characters, MSB first |
-| AppEUI (JoinEUI) | empty | 16 hexadecimal characters, MSB first |
-| AppKey | empty | 32 hexadecimal characters, MSB first |
-| App Port | 2 | Uplink FPort, 1 to 223 |
+| Use LoRaWAN | off | Enables LoRaWAN as a transport; the other fields appear when it is ticked |
+| DevEUI | empty | 16 hexadecimal characters, MSB first (checked by the node) |
+| JoinEUI (AppEUI) | empty | 16 hexadecimal characters, MSB first (checked by the node) |
+| AppKey | empty | 32 hexadecimal characters, MSB first. Never shown again: empty keeps the stored key. |
+| Port | 2 | Uplink FPort, 1 to 223 |
 
 Register the device on the network server as LoRaWAN EU868, OTAA, class A. Then install the decoder [tools/lorawan/sennse_codec.js](tools/lorawan/sennse_codec.js) in the device profile (ChirpStack: *Device profile > Codec > JavaScript functions*). The decoder produces the same keys and values as the ThingsBoard telemetry.
 
@@ -189,11 +200,12 @@ Register the device on the network server as LoRaWAN EU868, OTAA, class A. Then 
 
 | Portal field | Default | Notes |
 |---|---|---|
-| Enable BSEC Calibration State Save/Export | on | Stored and reported only; it does not change how the firmware operates (see TECHNICAL_REFERENCE.md) |
-| External sensors | off | Probes ports E0 and E1 at every acquisition |
-| Connection Priority | ETH → WiFi → LoRa | Alternative: ETH → LoRa → WiFi |
-| Base Sample/Log Interval (seconds) | 30 | Deep-sleep time between acquisitions, 15 to 3600 in the portal |
-| Data Send Every (base intervals) | 2 | Transmission at every Nth acquisition, 1 to 1000 |
+| External sensor ports E0 and E1 | off | Probes ports E0 and E1 at every acquisition |
+| If Ethernet is not connected | Wi-Fi first, then LoRaWAN | Alternative: LoRaWAN first, then Wi-Fi |
+| Sample interval | 300 s, fixed | One acquisition every 5 minutes, required by the BME688 gas calibration (BSEC2 ULP mode); shown in the *This node* box |
+| Send every | 10 minutes | 5, 10, 15, 30 minutes or 1 hour (stored as every 1, 2, 3, 6 or 12 acquisitions; a different stored value is kept and listed) |
+
+The `bmeCalibrationMode` setting is no longer in the portal; it was stored and reported only and did not change how the firmware operates.
 
 The deep-sleep time is added to the time the device spends awake, so the actual acquisition period is longer than the base interval.
 
@@ -207,14 +219,14 @@ These values apply when nothing is stored and are identical to `data/config.json
 | `wifiSSID` | empty | `loraAppPort` | `2` |
 | `wifiPassword` | empty | `connectionPriority` | `true` (ETH → Wi-Fi → LoRa) |
 | `wifiAuthMode` | `psk` | `wifiEapUsername` | empty |
-| `wifiEapIdentity` | empty | | |
+| `wifiEapIdentity` | empty | `sdLogEnabled` | `true` (microSD history on) |
 | `staticIP` | `0.0.0.0` (DHCP) | `bmeCalibrationMode` | `true` |
 | `thingsBoardToken` | empty | `externalSensorsEnabled` | `false` |
 | `thingsBoardServer` | empty | `firmwareTitle` | `SENNSE` (fixed by the firmware) |
 | `thingsBoardPort` | `1884` | `firmwareVersion` | `0.0.2` (fixed by the firmware) |
 | `maxMessageSize` | `1024` | `firmwareFailureRetries` | `12` |
 | `loraEnabled` | `false` | `firmwarePacketSize` | `4096` |
-| `loraDevEUI` | empty | `baseIntervalSeconds` | `30` |
+| `loraDevEUI` | empty | `baseIntervalSeconds` | `300` (fixed) |
 | `loraAppEUI` | empty | `dataSendEvery` | `2` |
 
 ## Serial monitor
@@ -237,11 +249,20 @@ For more detailed output, add `-D SENNSE_DEBUG_LOGS` to `build_flags` in `platfo
 | Red | Charger reports a fault or status flag |
 | Off | Deep sleep, or while an external sensor port is in use |
 
+These signals take priority over the colours above (since 0.0.9):
+
+| Signal | Meaning |
+|---|---|
+| White, steady | The USER button is held: keep holding for the factory reset |
+| Red, three quick flashes, then red | Factory reset started: the button can be released |
+| Magenta, blinking once a second | Setup portal active (network `SENNSE-XXXX`) |
+| Green, steady | Settings saved; the node restarts after 12 s |
+
 ## Reset and reconfiguration
 
 | Procedure | How | What is erased | What is kept |
 |---|---|---|---|
-| **Factory reset** | Hold the USER button for 5 seconds while the device is awake. Holding it from wake-up also counts, because the button wakes the device. | Configuration (NVS and `/config.json`), BSEC2 calibration states, the transmission queue, the record counter and the time reference. The whole NVS partition is erased. | microSD contents, firmware |
+| **Factory reset** | Hold the USER button until the LED, white while the button is held, flashes red three times (about 5 seconds; from deep sleep, the count starts when the node wakes up, so hold it a moment longer). | Configuration (NVS and `/config.json`), BSEC2 calibration states, the transmission queue, the record counter and the time reference. The whole NVS partition is erased. | microSD contents, firmware |
 | **SPIFFS re-upload** | `pio run -e esp32_wroom -t uploadfs` | `/config.json`, replaced by `data/config.json` | All NVS data (queue, BSEC2 states, counter, backup configuration) |
 | **ThingsBoard shared attributes** | Set the attributes on the device in ThingsBoard | Nothing. Only the listed parameters change. | Everything else |
 
@@ -255,6 +276,7 @@ You can also upload a `config.json` that already contains a complete configurati
 
 ## Further documentation
 
+- [CHANGELOG.md](CHANGELOG.md): changes in each firmware release.
 - [TECHNICAL_REFERENCE.md](TECHNICAL_REFERENCE.md): firmware architecture, hardware driver APIs, sensors and BSEC2, power management, connectivity, data formats, configuration and OTA, known limitations and security considerations.
 - [docs/build/BUILD.md](docs/build/BUILD.md): reproducible build environment.
 - [docs/build/BUILD-VERIFICATION.md](docs/build/BUILD-VERIFICATION.md): build verification results and limits.

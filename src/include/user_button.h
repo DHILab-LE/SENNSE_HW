@@ -26,6 +26,17 @@ void cancelWakeHoldMonitor();
  * @return false when the task could not be created.
  */
 bool begin();
+
+/**
+ * @brief Blocks while the button is held, so a press is never cut by deep sleep.
+ *
+ * Call right before esp_deep_sleep_start(). Going to sleep with the button
+ * held would wake the device at once (EXT0, level low) and restart the 5-second
+ * count, so a long press would never reach the factory reset. The button task
+ * triggers the reset during the wait; the wait is bounded in case the input
+ * is stuck low.
+ */
+void waitForRelease();
 } // namespace UserButton
 
 #endif // USER_BUTTON_H

@@ -22,8 +22,18 @@ extern const char *ntpServer;
 extern const long gmtOffset_sec;
 extern const int daylightOffset_sec;
 
+/** @brief Starts SNTP; after a boot that is not a deep-sleep wake-up the time is untrusted until synced. */
+void beginTimeSync();
+/** @brief True once SNTP has set the time since the last boot that was not a deep-sleep wake-up. */
+bool isSystemTimeSynced();
+/** @brief Starts an SNTP request; called as soon as Ethernet or Wi-Fi has an address. */
+void requestTimeSync();
+/** @brief Waits up to maxMs from the request for the answer, only if the time is untrusted or older than 6 h. */
+void completeTimeSync(uint32_t maxMs);
 void setupNetworkConnection();
 bool startEthernetForTransmission(uint32_t timeoutMs);
+/** @brief True when the last startEthernetForTransmission() saw the cable link up (even without an address). */
+bool lastEthernetAttemptHadLink();
 void stopEthernetAfterTransmission();
 const char *getConnectionTypeString();
 String getNetworkIP();

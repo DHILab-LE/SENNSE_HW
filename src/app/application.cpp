@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include "esp_log.h"
 #include "esp_sleep.h"
+#include "esp_timer.h"
 #include "time.h"
 
 #include "board_support.h"
@@ -46,8 +47,7 @@ uint32_t transmissionEvery()
 
 uint32_t baseIntervalSeconds()
 {
-    return deviceConfig.baseIntervalSeconds ? deviceConfig.baseIntervalSeconds
-                                            : DEFAULT_CONFIG.baseIntervalSeconds;
+    return SAMPLE_INTERVAL_SECONDS;
 }
 
 [[noreturn]] void halt()
@@ -102,12 +102,31 @@ bool loadConfiguration()
 
     // SPIFFS first, then the Preferences copy.
     const bool loaded = loadConfig();
+    // The sample interval is fixed by the BSEC2 ULP mode, whatever was stored.
+    deviceConfig.baseIntervalSeconds = SAMPLE_INTERVAL_SECONDS;
     const bool ready = loaded && deviceConfig.onboardingCompleted && isConfigValid();
     Serial.println("========================================");
-    Serial.printf("SENNSE CNR | Firmware %s\n", deviceConfig.firmwareVersion);
+    Serial.printf("SENNSE CNR | %s | Firmware %s\n", nodeIdentifier(), deviceConfig.firmwareVersion);
     Serial.println("========================================");
     Serial.printf("[BOOT] Configuration: %s\n", ready ? "OK" : "FAILED");
     return ready;
+}
+
+// Unconfigured node nobody is setting up: stop the radio and wait for the
+// USER button instead of draining the battery. The button wake-up restarts
+// the setup portal (the configuration is still missing).
+[[noreturn]] void sleepUntilButton()
+{
+    Serial.println("[ONBOARDING] No device connected for 15 minutes; sleeping until the USER button is pressed");
+    stopOnboarding();
+    UserButton::waitForRelease();
+    while (!BoardSupport::prepareForDeepSleep())
+    {
+        Serial.println("[SYSTEM] Deep-sleep preparation failed; retrying");
+        delay(1000);
+    }
+    esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(PIN_RESET_BUTTON), 0);
+    esp_deep_sleep_start();
 }
 
 void runOnboarding(void (*service)())
@@ -121,6 +140,10 @@ void runOnboarding(void (*service)())
         handleWebServerLoop();
         if (service != nullptr)
             service();
+#ifndef SENNSE_FORCE_ONBOARDING
+        if (onboardingIdleTimedOut())
+            sleepUntilButton();
+#endif
         delay(10);
     }
 
@@ -141,6 +164,17 @@ void startServices()
                   deviceConfig.connectionPriority ? "Wi-Fi" : "LoRa",
                   deviceConfig.connectionPriority ? "LoRa" : "Wi-Fi");
 
+    // After power-on, reset, setup or OTA (not a deep-sleep wake-up) the first
+    // cycle transmits right away, so a newly installed node shows its data
+    // without waiting a whole transmission interval; then the interval applies.
+    // This also clears a stale RTC counter, which survives a software restart.
+    const esp_sleep_wakeup_cause_t wakeCause = esp_sleep_get_wakeup_cause();
+    if (wakeCause != ESP_SLEEP_WAKEUP_TIMER && wakeCause != ESP_SLEEP_WAKEUP_EXT0)
+    {
+        cycleTick = transmissionEvery() - 1U;
+        Serial.println("[SCHEDULE] First cycle after start-up: transmitting now");
+    }
+
     // One tick per wake, that is, per acquisition.
     cycleTick++;
     SENNSE_DEBUG_PRINTF("[SCHEDULE] cycle tick=%lu\n", static_cast<unsigned long>(cycleTick));
@@ -153,7 +187,7 @@ void startServices()
     Serial.printf("[BOOT] Sensors: %s\n", sensorsInitializationOk ? "OK" : "FAILED");
 
     // The microSD card and the LoRa radio are powered on demand only.
-    configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+    beginTimeSync();
     Serial.println("[BOOT] Initialization complete");
 }
 
@@ -162,7 +196,7 @@ Data acquireSample()
     uint64_t timestampMs = 0;
     struct tm timeInfo{};
     time_t now = 0;
-    bool timestampValid = getLocalTime(&timeInfo, TIME_READ_TIMEOUT_MS);
+    bool timestampValid = isSystemTimeSynced() && getLocalTime(&timeInfo, TIME_READ_TIMEOUT_MS);
     if (timestampValid)
     {
         time(&now);
@@ -190,16 +224,19 @@ void processSample(const Data &sample)
 
     if (!record.environmentalValid)
     {
-        // An invalid sample is neither stored nor sent; samples already
-        // buffered are still sent when the transmission interval is reached.
+        // An invalid sample is neither stored nor sent. The session still
+        // runs at the transmission interval, with or without buffered
+        // samples: it is also the only way for a node whose sensor fails to
+        // receive shared attributes and an OTA update.
         Serial.println("[NETWORK] Environmental sample invalid; logged on the microSD card only");
-        if (cycleTick >= transmissionEvery() && getBufferCount() > 0U)
+        if (cycleTick >= transmissionEvery())
         {
-            Serial.println("[NETWORK] Sending previously buffered valid samples only");
-            if (Transmission::sendWithFallback(record, true, false))
+            Serial.printf("[NETWORK] Session without the current sample (%u buffered)\n",
+                          static_cast<unsigned>(getBufferCount()));
+            if (Transmission::sendWithFallback(record, false, false))
                 cycleTick = 0;
             else
-                Serial.println("[NETWORK] Prior buffered samples remain pending");
+                Serial.println("[NETWORK] Session failed; buffered samples remain pending");
         }
         return;
     }
@@ -237,6 +274,8 @@ void enterDeepSleep()
     PHASE_END(BsecStateSave);
 
     PHASE_BEGIN(SleepPrepare);
+    // Before the power domains go off: the LED keeps showing the press.
+    UserButton::waitForRelease();
 
     if (tb && tb->connected())
         tb->disconnect();
@@ -252,12 +291,17 @@ void enterDeepSleep()
         delay(1000);
     }
 
+    // Wake-up to wake-up period = SAMPLE_INTERVAL_SECONDS (BSEC2 ULP timing):
+    // the time already spent awake in this cycle is subtracted.
     const uint32_t wakeIntervalSeconds = baseIntervalSeconds();
-    esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(wakeIntervalSeconds) * 1000000ULL);
+    const uint64_t periodUs = static_cast<uint64_t>(wakeIntervalSeconds) * 1000000ULL;
+    const uint64_t awakeUs = static_cast<uint64_t>(esp_timer_get_time());
+    const uint64_t sleepUs = awakeUs + 1000000ULL < periodUs ? periodUs - awakeUs : 1000000ULL;
+    esp_sleep_enable_timer_wakeup(sleepUs);
     esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(PIN_RESET_BUTTON), 0);
     PHASE_END(SleepPrepare);
     Serial.printf("[SYSTEM] Entering deep sleep | wake in %u s | USER button enabled\n",
-                  static_cast<unsigned int>(wakeIntervalSeconds));
+                  static_cast<unsigned int>(sleepUs / 1000000ULL));
     PHASE_FINISH_CYCLE(wakeIntervalSeconds);
     esp_deep_sleep_start();
 }
@@ -303,11 +347,12 @@ void loop()
         return;
     }
 
-    if (!tb)
+    if (!tb && !createThingsBoardClient(deviceConfig.maxMessageSize))
     {
-        Serial.println("[NETWORK] ERROR: telemetry client unavailable");
-        delay(1000);
-        return;
+        // Out of memory at start-up: do not spin awake on the battery. The next
+        // wake-up boots again and retries the allocation.
+        Serial.println("[NETWORK] ERROR: telemetry client unavailable; sleeping until the next cycle");
+        enterDeepSleep();
     }
 
     processSample(acquireSample());

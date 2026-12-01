@@ -1,0 +1,96 @@
+--- a/platformio.ini
++++ b/platformio.ini
+@@ -13,6 +13,8 @@
+ board = esp32dev
+ framework = arduino
+ board_build.filesystem = spiffs
++; Two 1920 KB OTA slots and a 128 KB SPIFFS (see partitions_sennse.csv).
++board_build.partitions = partitions_sennse.csv
+ monitor_speed = 115200
+ platform_packages =
+     platformio/framework-arduinoespressif32 @ 4.20017.260907+sha.dcc1105b
+--- /dev/null
++++ b/partitions_sennse.csv
+@@ -0,0 +1,13 @@
++# SENNSE partition table (4 MB flash), from 28/11/2026.
++# Two OTA app slots of 1920 KB (default table: 1280 KB). SPIFFS holds only
++# /config.json and the optional Wi-Fi CA certificate, so it is reduced from
++# 1408 KB to 128 KB. nvs and otadata keep the default offsets, so the stored
++# configuration, BSEC states and the sample queue survive the change.
++# Changing this table requires a USB upload; OTA cannot change it.
++# Name,   Type, SubType, Offset,   Size,     Flags
++nvs,      data, nvs,     0x9000,   0x5000,
++otadata,  data, ota,     0xe000,   0x2000,
++app0,     app,  ota_0,   0x10000,  0x1E0000,
++app1,     app,  ota_1,   0x1F0000, 0x1E0000,
++spiffs,   data, spiffs,  0x3D0000, 0x20000,
++coredump, data, coredump,0x3F0000, 0x10000,
+--- a/src/core/sensors.cpp
++++ b/src/core/sensors.cpp
+@@ -284,13 +284,35 @@
+ 
+ // BSEC requires timestamps that keep increasing. Bsec2 uses millis() by
+ // default, which restarts at 0 at every wake-up from deep sleep. The RTC timer
+-// counts from power-on through deep sleep. The value wraps every 49.7 days;
+-// BSEC then sees time go back once.
++// counts through deep sleep but restarts at power-on, while a state restored
++// from NVS remembers the time of its last measurement and BSEC would not
++// measure again until the clock passes it. The clock value at each NVS save is
++// therefore stored next to the state, and after a power-on the clock resumes
++// from it (offset kept in RTC memory). The value wraps every 49.7 days; BSEC
++// then sees time go back once.
++static constexpr char BSEC_NVS_CLOCK_KEY[] = "clock";
++RTC_DATA_ATTR static uint64_t bsecClockOffsetMs = 0U;
++
++static uint64_t bsecRtcMs()
++{
++    return esp_rtc_get_time_us() / 1000ULL;
++}
++
+ static unsigned long bsecClockMs()
+ {
+-    return static_cast<unsigned long>(esp_rtc_get_time_us() / 1000ULL);
++    return static_cast<unsigned long>(bsecRtcMs() + bsecClockOffsetMs);
+ }
+ 
++// After a state restored from NVS: continue one sample interval after the
++// clock value of that save, so the next measurement is due now.
++static void bsecResumeClockAfter(uint64_t savedClockMs)
++{
++    const uint64_t resumeMs = savedClockMs + static_cast<uint64_t>(SAMPLE_INTERVAL_SECONDS) * 1000ULL;
++    const uint64_t nowMs = bsecRtcMs() + bsecClockOffsetMs;
++    if (resumeMs > nowMs)
++        bsecClockOffsetMs += resumeMs - nowMs;
++}
++
+ // I2C descriptors for the BME68x library (address only; same bus for all ports).
+ static bme68xScommT bsecCommLow{};
+ static bme68xScommT bsecCommHigh{};
+@@ -545,6 +567,7 @@
+             return;
+         }
+         const size_t written = statePrefs.putBytes(BSEC_NVS_STATE_KEY, &record, sizeof(record));
++        statePrefs.putULong64(BSEC_NVS_CLOCK_KEY, bsecRtcMs() + bsecClockOffsetMs);
+         statePrefs.end();
+         if (written != sizeof(record))
+         {
+@@ -658,6 +681,8 @@
+ 
+     BsecNvsStateRecord record{};
+     const size_t readSize = statePrefs.getBytes(BSEC_NVS_STATE_KEY, &record, sizeof(record));
++    // 0 for records saved before the clock was stored (27/11/2026).
++    const uint64_t savedClockMs = statePrefs.getULong64(BSEC_NVS_CLOCK_KEY, 0U);
+     statePrefs.end();
+     if (readSize != sizeof(record))
+     {
+@@ -691,7 +716,9 @@
+ 
+     if (rtcSlot != nullptr)
+         rtcSlot->nvsUpToDateOnce = true;
+-    Serial.printf("[%s] State restored from NVS\n", label);
++    bsecResumeClockAfter(savedClockMs);
++    Serial.printf("[%s] State restored from NVS (BSEC time resumes at %lu s)\n", label,
++                  static_cast<unsigned long>(bsecClockMs() / 1000UL));
+     SENNSE_DEBUG_PRINTF("[%s][NVS] State restored bytes=%u addr=0x%02X configCRC=%08lX\n",
+                         label, static_cast<unsigned int>(record.stateSize), address,
+                         static_cast<unsigned long>(record.configurationCrc));

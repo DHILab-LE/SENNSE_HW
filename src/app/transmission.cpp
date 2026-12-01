@@ -1,6 +1,7 @@
 #include "transmission.h"
 
 #include <Arduino.h>
+#include "esp_sleep.h"
 
 #include "config.h"
 #include "data_buffer.h"
@@ -91,28 +92,83 @@ bool sendOverThingsBoard(const Data &currentSample, bool sampleBuffered,
     if (sent && tb->connected())
     {
         // Let the MQTT client flush the queued messages.
-        for (uint8_t i = 0; i < 3; ++i)
+        for (uint8_t i = 0; i < 2; ++i)
         {
             tb->loop();
-            delay(100);
+            delay(50);
         }
     }
 
     PHASE_END(CloudSend);
+    // The firmware assignment arrives with the shared attributes: the OTA
+    // response window is spent only when another version is assigned.
     if (tb->connected())
-        runOtaCheck();
+    {
+        if (firmwareUpdateOffered())
+            runOtaCheck();
+        else
+            reportFirmwareUpToDate();
+    }
+    // Keep the link up for the NTP answer when the clock needs it.
+    completeTimeSync(5000U);
     return sent;
+}
+
+// Ethernet without a cable costs about 6 s per session (PHY power-up, link
+// wait). After a session that saw no link, the next sessions skip Ethernet and
+// it is probed again about once an hour. Every boot that is not a deep-sleep
+// wake-up probes it (the counter in RTC memory is not trusted then).
+constexpr uint8_t ETHERNET_SKIP_SESSIONS_MAX = 12U;
+constexpr uint32_t ETHERNET_PROBE_PERIOD_S = 3600U;
+RTC_DATA_ATTR uint8_t ethernetSkipsLeft = 0U;
+
+bool deepSleepWake()
+{
+    const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    return cause == ESP_SLEEP_WAKEUP_TIMER || cause == ESP_SLEEP_WAKEUP_EXT0;
+}
+
+bool hasOtherTransport()
+{
+    return deviceConfig.wifiSSID[0] != '\0' || deviceConfig.loraEnabled;
+}
+
+uint8_t ethernetSkipSessions()
+{
+    // Sessions in one probe period: base interval x dataSendEvery per session.
+    const uint32_t sessionS = static_cast<uint32_t>(SAMPLE_INTERVAL_SECONDS) *
+                              (deviceConfig.dataSendEvery > 0 ? deviceConfig.dataSendEvery : 1U);
+    uint32_t sessions = sessionS > 0U ? ETHERNET_PROBE_PERIOD_S / sessionS : 0U;
+    if (sessions > 0U)
+        sessions -= 1U; // the probing session itself
+    return static_cast<uint8_t>(sessions > ETHERNET_SKIP_SESSIONS_MAX ? ETHERNET_SKIP_SESSIONS_MAX : sessions);
 }
 
 bool tryEthernet(const Data &sample, bool sampleBuffered, bool currentSampleValid)
 {
+    if (!deepSleepWake() || ethernetSkipsLeft > ETHERNET_SKIP_SESSIONS_MAX)
+        ethernetSkipsLeft = 0U;
+    if (ethernetSkipsLeft > 0U && hasOtherTransport())
+    {
+        ethernetSkipsLeft--;
+        Serial.printf("[NETWORK] Ethernet skipped (no cable at the last attempt; next check in %u session(s))\n",
+                      static_cast<unsigned>(ethernetSkipsLeft) + 1U);
+        return false;
+    }
+
     PHASE_SCOPE(Ethernet);
+    // Set here, not only by the network event handler: that handler is
+    // registered with the Ethernet driver, which skipped sessions never start
+    // (the attributes then reported the MAC and IP of the idle Ethernet port).
+    current_connection = ETHERNET;
     Serial.println("[NETWORK] Attempt Ethernet");
     PHASE_BEGIN(EthernetLink);
     const bool linkUp = startEthernetForTransmission(ETHERNET_IP_TIMEOUT_MS);
     PHASE_END(EthernetLink);
     if (!linkUp)
     {
+        // Only a missing cable is remembered; a link without an address is retried.
+        ethernetSkipsLeft = lastEthernetAttemptHadLink() ? 0U : ethernetSkipSessions();
         Serial.println("[ETH] Link/IP unavailable; continuing fallback");
         PHASE_BEGIN(EthernetStop);
         stopEthernetAfterTransmission();
@@ -120,6 +176,7 @@ bool tryEthernet(const Data &sample, bool sampleBuffered, bool currentSampleVali
         return false;
     }
 
+    ethernetSkipsLeft = 0U;
     PHASE_BEGIN(CloudConnect);
     const bool connected = connectToThingsBoard();
     PHASE_END(CloudConnect);
@@ -135,6 +192,7 @@ bool tryEthernet(const Data &sample, bool sampleBuffered, bool currentSampleVali
 bool tryWiFi(const Data &sample, bool sampleBuffered, bool currentSampleValid)
 {
     PHASE_SCOPE(WiFi);
+    current_connection = WIFI;
     for (uint8_t attempt = 1; attempt <= WIFI_ATTEMPTS; ++attempt)
     {
         Serial.printf("[NETWORK] Wi-Fi attempt %u/%u\n", attempt, WIFI_ATTEMPTS);

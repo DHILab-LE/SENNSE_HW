@@ -11,6 +11,7 @@
 #include "logging.h"
 #include "onboarding.h"
 #include "pins.h"
+#include "led_controller.h"
 #include "thingsboard_client.h"
 
 namespace UserButton
@@ -43,12 +44,55 @@ const char *factoryResetSource = "long press";
 
 void performFactoryReset();
 
+// LED feedback (status LED, priority over the power colour):
+// white while the button is held, three red flashes when the reset starts.
+constexpr uint32_t HOLD_LED_RELEASE_MS = 50U; // release must be stable this long
+bool holdLedOn = false;
+uint32_t releasedSinceMs = 0;
+
+void serviceHoldLed()
+{
+    if (factoryResetTriggered)
+        return;
+    const bool pressed = digitalRead(PIN_RESET_BUTTON) == LOW;
+    if (pressed)
+    {
+        releasedSinceMs = 0;
+        if (!holdLedOn)
+            holdLedOn = StatusLed::setOverride(StatusLed::Color::WHITE);
+        return;
+    }
+    if (!holdLedOn)
+        return;
+    const uint32_t now = millis();
+    if (releasedSinceMs == 0)
+        releasedSinceMs = now == 0 ? 1 : now;
+    else if (static_cast<uint32_t>(now - releasedSinceMs) >= HOLD_LED_RELEASE_MS)
+    {
+        StatusLed::clearOverride();
+        holdLedOn = false;
+    }
+}
+
+void flashResetConfirmed()
+{
+    for (uint8_t i = 0; i < 3; ++i)
+    {
+        StatusLed::setOverride(StatusLed::Color::RED_ONLY);
+        delay(150);
+        StatusLed::setOverride(StatusLed::Color::OFF);
+        delay(150);
+    }
+    StatusLed::setOverride(StatusLed::Color::RED_ONLY); // stays red until the restart
+}
+
 void triggerFactoryReset()
 {
     if (factoryResetTriggered)
         return;
     factoryResetTriggered = true;
     SENNSE_DEBUG_PRINTLN("[RESET] Factory reset threshold reached (5 s)");
+    flashResetConfirmed();
     performFactoryReset();
 }
 
@@ -147,6 +191,7 @@ void buttonTaskBody(void *)
     {
         serviceWakeHoldMonitor();
         button.tick();
+        serviceHoldLed();
         vTaskDelay(pdMS_TO_TICKS(BUTTON_POLL_INTERVAL_MS));
     }
 }
@@ -198,6 +243,25 @@ void armWakeHoldMonitor()
 void cancelWakeHoldMonitor()
 {
     clearWakeMonitor();
+}
+
+void waitForRelease()
+{
+    if (digitalRead(PIN_RESET_BUTTON) != LOW)
+        return;
+    SENNSE_DEBUG_PRINTLN("[BUTTON] Held; waiting for release before deep sleep");
+    const uint32_t startMs = millis();
+    while (static_cast<uint32_t>(millis() - startMs) < RESET_HOLD_TIME_MS + 2000U)
+    {
+        if (digitalRead(PIN_RESET_BUTTON) == HIGH)
+        {
+            delay(WAKE_RELEASE_DEBOUNCE_MS); // let the release settle
+            if (digitalRead(PIN_RESET_BUTTON) == HIGH)
+                return;
+        }
+        delay(10); // the button task runs and may trigger the reset
+    }
+    SENNSE_DEBUG_PRINTLN("[BUTTON] Still held after the wait; sleeping anyway");
 }
 
 bool begin()

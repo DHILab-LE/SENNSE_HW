@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SENNSE node setup</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="page">
+  <header class="brand">
+    <img src="logo.svg" alt="SENNSE">
+    <p>Node setup</p>
+  </header>
+
+  <section class="card">
+    <h2>This node</h2>
+    <dl class="status">
+      <div><dt>Node ID</dt><dd>SENNSE-3F2A</dd></div>
+      <div><dt>Firmware</dt><dd>0.0.7</dd></div>
+      <div><dt>Battery</dt><dd><span class="dot ok"></span>17 % &middot; charging</dd></div>
+      <div><dt>Sensors</dt><dd><span class="dot ok"></span>Internal OK</dd></div>
+      <div><dt>Sampling</dt><dd>Every 5 min</dd></div>
+      <div><dt>Ethernet</dt><dd><span class="dot warn"></span>No cable</dd></div>
+    </dl>
+  </section>
+
+  <form action="/save" method="post" id="setup">
+
+  <section class="card">
+    <h2>Wi-Fi</h2>
+    <p class="hint">The network the node uses to send its data.</p>
+    <label>Networks in range</label>
+    <div class="networks" id="networks">
+      <div class="net sel" data-ssid="Home-WiFi"><span>Home-WiFi</span><span><small>WPA2</small><span class="bars s4"><i></i><i></i><i></i><i></i></span></span></div>
+      <div class="net" data-ssid="lab-network"><span>lab-network</span><span><small>Enterprise</small><span class="bars s3"><i></i><i></i><i></i><i></i></span></span></div>
+      <div class="net" data-ssid="eduroam"><span>eduroam</span><span><small>Enterprise</small><span class="bars s2"><i></i><i></i><i></i><i></i></span></span></div>
+      <div class="net" data-ssid="Vodafone-A41C"><span>Vodafone-A41C</span><span><small>WPA2</small><span class="bars s1"><i></i><i></i><i></i><i></i></span></span></div>
+    </div>
+    <div class="field-note">2.4 GHz networks only. Tap a network or type its name below.</div>
+
+    <label for="wifi_ssid">Network name (SSID)</label>
+    <input type="text" id="wifi_ssid" name="wifi_ssid" value="Home-WiFi" maxlength="32" required>
+
+    <label for="wifi_auth_mode">Security</label>
+    <select id="wifi_auth_mode" name="wifi_auth_mode">
+      <option value="psk" selected>WPA/WPA2 Personal</option>
+      <option value="peap">WPA2 Enterprise (PEAP)</option>
+      <option value="ttls">WPA2 Enterprise (TTLS)</option>
+    </select>
+
+    <div id="enterprise" class="hidden">
+      <label for="wifi_eap_username">Username</label>
+      <input type="text" id="wifi_eap_username" name="wifi_eap_username" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="user or user@domain">
+      <label for="wifi_eap_identity">Outer identity <span class="opt">(optional)</span></label>
+      <input type="text" id="wifi_eap_identity" name="wifi_eap_identity" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Empty: same as username">
+    </div>
+
+    <label for="wifi_password">Password</label>
+    <div class="pw">
+      <input type="password" id="wifi_password" name="wifi_password" maxlength="63" autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="Saved password kept if empty">
+      <button type="button" onclick="var i=this.previousElementSibling;i.type=i.type=='password'?'text':'password';this.textContent=i.type=='password'?'Show':'Hide'">Show</button>
+    </div>
+    <div class="field-note">A password is saved on the node. Leave the field empty to keep it.</div>
+
+    <details id="ca" class="hidden">
+      <summary>Server certificate (Enterprise)</summary>
+      <label for="wifi_ca_pem" style="margin-top:12px">CA certificate <span class="opt">(PEM, optional)</span></label>
+      <textarea id="wifi_ca_pem" name="wifi_ca_pem" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+      <div class="field-note">Not installed. Without it the node cannot verify the authentication server.</div>
+    </details>
+
+    <details>
+      <summary>IP address</summary>
+      <label for="ip_mode" style="margin-top:12px">Address</label>
+      <select id="ip_mode" name="ip_mode">
+        <option value="dhcp" selected>Automatic (DHCP)</option>
+        <option value="static">Static</option>
+      </select>
+      <div id="static" class="hidden">
+        <label for="static_ip">Static address</label>
+        <input type="text" id="static_ip" name="static_ip" inputmode="decimal" placeholder="192.168.1.100" pattern="^((25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(25[0-5]|2[0-4]\d|1?\d?\d)$">
+        <div class="field-note">Gateway x.x.x.1, mask 255.255.255.0.</div>
+      </div>
+    </details>
+  </section>
+
+  <section class="card">
+    <h2>SENNSE platform</h2>
+    <p class="hint">Where the node sends its measurements.</p>
+    <div class="row">
+      <div>
+        <label for="tb_server">Server</label>
+        <input type="text" id="tb_server" name="tb_server" value="platform.example.org" maxlength="63" autocapitalize="off" spellcheck="false" required>
+      </div>
+      <div class="narrow">
+        <label for="tb_port">Port</label>
+        <input type="number" id="tb_port" name="tb_port" value="1883" min="1" max="65535" required>
+      </div>
+    </div>
+    <label for="tb_token">Device token</label>
+    <div class="pw">
+      <input type="password" id="tb_token" name="tb_token" maxlength="31" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Saved token kept if empty">
+      <button type="button" onclick="var i=this.previousElementSibling;i.type=i.type=='password'?'text':'password';this.textContent=i.type=='password'?'Show':'Hide'">Show</button>
+    </div>
+    <div class="field-note">Copy it from the device page of the SENNSE platform.</div>
+    <details>
+      <summary>Advanced</summary>
+      <label for="max_message_size" style="margin-top:12px">Maximum message size <span class="opt">(bytes)</span></label>
+      <input type="number" id="max_message_size" name="max_message_size" value="1024" min="512" max="8192">
+    </details>
+  </section>
+
+  <section class="card">
+    <h2>Transmission</h2>
+    <p class="hint">The node measures every 5 minutes and sends the samples in groups.</p>
+    <label for="data_send_every">Send every</label>
+    <select id="data_send_every" name="data_send_every">
+      <option value="1">5 minutes (every sample)</option>
+      <option value="2" selected>10 minutes</option>
+      <option value="3">15 minutes</option>
+      <option value="6">30 minutes</option>
+      <option value="12">1 hour</option>
+    </select>
+    <div class="field-note">Longer intervals save battery. Samples wait in the node's memory (up to 5).</div>
+
+    <label for="connection_priority">If Ethernet is not connected</label>
+    <select id="connection_priority" name="connection_priority">
+      <option value="1" selected>Wi-Fi first, then LoRaWAN</option>
+      <option value="0">LoRaWAN first, then Wi-Fi</option>
+    </select>
+
+    <label class="check"><input type="checkbox" id="lora_enabled" name="lora_enabled"> Use LoRaWAN</label>
+    <div id="lora" class="hidden">
+      <label for="lora_deveui">DevEUI</label>
+      <input type="text" id="lora_deveui" name="lora_deveui" maxlength="16" pattern="[0-9A-Fa-f]{16}" placeholder="16 hex digits, MSB first" autocapitalize="characters" spellcheck="false">
+      <label for="lora_appeui">JoinEUI (AppEUI)</label>
+      <input type="text" id="lora_appeui" name="lora_appeui" maxlength="16" pattern="[0-9A-Fa-f]{16}" placeholder="16 hex digits, MSB first" autocapitalize="characters" spellcheck="false">
+      <label for="lora_appkey">AppKey</label>
+      <input type="password" id="lora_appkey" name="lora_appkey" maxlength="32" pattern="[0-9A-Fa-f]{32}" placeholder="32 hex digits; saved key kept if empty" autocomplete="off" spellcheck="false">
+      <label for="lora_appport">Port <span class="opt">(1&ndash;223)</span></label>
+      <input type="number" id="lora_appport" name="lora_appport" value="2" min="1" max="223">
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Sensors</h2>
+    <label class="check" style="margin-top:0"><input type="checkbox" id="external_sensors_enabled" name="external_sensors_enabled"> External sensor ports E0 and E1</label>
+    <div class="field-note">Enable only if external sensor modules are connected.</div>
+  </section>
+
+  <footer class="foot">
+    <img src="logo_cnr_ispc.svg" alt="CNR - Istituto di Scienze del Patrimonio Culturale">
+    <p>Node SENNSE-3F2A &middot; firmware 0.0.7</p>
+  </footer>
+  </form>
+</main>
+
+<div class="savebar"><button class="btn" type="submit" form="setup">Save and restart</button></div>
+
+<script>
+(function () {
+  function $(id) { return document.getElementById(id); }
+  function sync() {
+    var enterprise = $('wifi_auth_mode').value != 'psk';
+    $('enterprise').classList.toggle('hidden', !enterprise);
+    $('ca').classList.toggle('hidden', !enterprise);
+    $('static').classList.toggle('hidden', $('ip_mode').value != 'static');
+    $('lora').classList.toggle('hidden', !$('lora_enabled').checked);
+  }
+  ['wifi_auth_mode', 'ip_mode', 'lora_enabled'].forEach(function (id) { $(id).addEventListener('change', sync); });
+  Array.prototype.forEach.call(document.querySelectorAll('.net'), function (n) {
+    n.addEventListener('click', function () {
+      Array.prototype.forEach.call(document.querySelectorAll('.net'), function (o) { o.classList.remove('sel'); });
+      n.classList.add('sel');
+      $('wifi_ssid').value = n.getAttribute('data-ssid');
+    });
+  });
+  sync();
+})();
+</script>
+</body>
+</html>

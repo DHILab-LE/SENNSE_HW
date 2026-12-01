@@ -1,5 +1,8 @@
 #include "board_power.h"
 
+#include <freertos/FreeRTOS.h>
+#include <freertos/semphr.h>
+
 #include "led_controller.h"
 #include "tca6408_driver.h"
 
@@ -42,10 +45,27 @@ bool logSetFailure(Domain domain, bool enabled, bool shadowValidBefore,
                   shadowValidBefore ? 1U : 0U, reason);
     return false;
 }
+SemaphoreHandle_t lockHandle()
+{
+    // Function-local static: created once, thread-safely, at first use.
+    static SemaphoreHandle_t handle = xSemaphoreCreateRecursiveMutex();
+    return handle;
+}
 } // namespace
+
+Lock::Lock()
+{
+    xSemaphoreTakeRecursive(lockHandle(), portMAX_DELAY);
+}
+
+Lock::~Lock()
+{
+    xSemaphoreGiveRecursive(lockHandle());
+}
 
 bool begin()
 {
+    Lock lock;
     tca6507Allowed = false;
     ready = false;
     shadowValid = false;
@@ -76,6 +96,7 @@ bool begin()
 
 bool set(Domain domain, bool enabled)
 {
+    Lock lock;
     const bool shadowValidBefore = shadowValid;
     if (domain == Domain::LAN || domain == Domain::POE_MPS_RESERVED)
         return logSetFailure(domain, enabled, shadowValidBefore, "UNSUPPORTED_DOMAIN");
@@ -211,6 +232,7 @@ bool supplyStatus(bool &active)
 
 bool allOff()
 {
+    Lock lock;
     if (!ready)
         return false;
     tca6507Allowed = false;

@@ -12,6 +12,10 @@ enum WifiAuthMode : uint8_t
     WIFI_AUTH_MODE_TTLS = 2  // WPA2-Enterprise, EAP-TTLS (MSCHAPv2 inner method)
 };
 
+// BSEC2 runs the BME688 in ultra-low-power (ULP) mode: one measurement every
+// 300 s. The wake-up cycle must match, so the sample interval is fixed.
+constexpr uint32_t SAMPLE_INTERVAL_SECONDS = 300U;
+
 // Configuration structure
 struct DeviceConfig
 {
@@ -54,6 +58,10 @@ struct DeviceConfig
     uint8_t wifiAuthMode;      // WifiAuthMode
     char wifiEapIdentity[65];  // Outer (anonymous) identity, max 64 chars
     char wifiEapUsername[65];  // Inner identity (account username), max 64 chars
+
+    // Local history on the microSD card (schema 6). When false the card is
+    // never powered and nothing is logged.
+    bool sdLogEnabled;
 };
 
 // Optional CA certificate (PEM) used to validate the RADIUS server in
@@ -88,5 +96,8 @@ bool saveConfig();
 void resetConfig();
 void printConfig();
 bool isConfigValid();
+
+/** Node identifier "SENNSE-XXXX" from the last two bytes of the Wi-Fi station MAC (the setup portal network name). */
+const char *nodeIdentifier();
 
 #endif // CONFIG_H

@@ -8,6 +8,7 @@
 #include <hal/hal.h>
 #include <math.h>
 #include <string.h>
+#include <esp_sleep.h>
 
 #include "config.h"
 #include "pins.h"
@@ -23,6 +24,107 @@ static bool loraTxComplete = false;
 static uint8_t devEui_lsb[8];
 static uint8_t appEui_lsb[8];
 static uint8_t appKey_msb[16];
+
+// ---- Session kept across deep sleep ----
+// Without it every transmission started with an OTAA join: a join request,
+// a 5-6 s wait for the join-accept, and a random 16-bit DevNonce that network
+// servers (LoRaWAN 1.0.3+) refuse to see twice, so with one join every
+// 10 minutes repeated nonces become likely within days. The session (address,
+// keys, frame counters, data rate, channels, link-check counter) is saved in
+// RTC memory after each session and restored at the next deep-sleep wake-up.
+// LMIC's own link check (ADRACKReq, then rejoin) keeps working across cycles.
+// RTC memory is trusted only after a deep-sleep wake-up; any other boot, or
+// other LoRaWAN credentials, means a new join.
+struct LoraRtcSession
+{
+    uint32_t magic;
+    uint32_t credentialsCrc;
+    u4_t netid;
+    devaddr_t devaddr;
+    u1_t nwkKey[16];
+    u1_t artKey[16];
+    u4_t seqnoUp;
+    u4_t seqnoDn;
+    u1_t datarate;
+    s1_t adrTxPow;
+    s2_t adrAckReq;
+    u1_t dn2Dr;
+    u4_t dn2Freq;
+    u1_t rxDelay;
+    u1_t rx1DrOffset;
+    u4_t channelFreq[MAX_CHANNELS];
+    u2_t channelDrMap[MAX_CHANNELS];
+    u2_t channelMap;
+};
+static constexpr uint32_t LORA_SESSION_MAGIC = 0x4C534531U; // "LSE1"
+RTC_DATA_ATTR static LoraRtcSession loraSession;
+static bool loraSessionRestored = false;
+
+static uint32_t credentialsCrc()
+{
+    // FNV-1a over the three credential strings.
+    uint32_t hash = 2166136261U;
+    const char *fields[] = {deviceConfig.loraDevEUI, deviceConfig.loraAppEUI, deviceConfig.loraAppKey};
+    for (const char *field : fields)
+        for (const char *c = field; *c != '\0'; ++c)
+            hash = (hash ^ static_cast<uint8_t>(*c)) * 16777619U;
+    return hash;
+}
+
+static bool loraSessionUsable()
+{
+    const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    if (cause != ESP_SLEEP_WAKEUP_TIMER && cause != ESP_SLEEP_WAKEUP_EXT0)
+        return false;
+    return loraSession.magic == LORA_SESSION_MAGIC && loraSession.credentialsCrc == credentialsCrc();
+}
+
+static void forgetLoraSession()
+{
+    loraSession.magic = 0U;
+}
+
+static void saveLoraSession()
+{
+    LoraRtcSession session{};
+    session.magic = LORA_SESSION_MAGIC;
+    session.credentialsCrc = credentialsCrc();
+    LMIC_getSessionKeys(&session.netid, &session.devaddr, session.nwkKey, session.artKey);
+    session.seqnoUp = LMIC.seqnoUp;
+    session.seqnoDn = LMIC.seqnoDn;
+    session.datarate = LMIC.datarate;
+    session.adrTxPow = LMIC.adrTxPow;
+    session.adrAckReq = LMIC.adrAckReq;
+    session.dn2Dr = LMIC.dn2Dr;
+    session.dn2Freq = LMIC.dn2Freq;
+    session.rxDelay = LMIC.rxDelay;
+    session.rx1DrOffset = LMIC.rx1DrOffset;
+    memcpy(session.channelFreq, LMIC.channelFreq, sizeof(session.channelFreq));
+    memcpy(session.channelDrMap, LMIC.channelDrMap, sizeof(session.channelDrMap));
+    session.channelMap = LMIC.channelMap;
+    loraSession = session;
+}
+
+// After LMIC_reset(): replaces the join with the saved session.
+static void restoreLoraSession()
+{
+    const LoraRtcSession &session = loraSession;
+    LMIC_setSession(session.netid, session.devaddr,
+                    const_cast<xref2u1_t>(session.nwkKey), const_cast<xref2u1_t>(session.artKey));
+    // LMIC_setSession() installs the default channels: put back the ones
+    // received with the join-accept and the MAC state.
+    memcpy(LMIC.channelFreq, session.channelFreq, sizeof(LMIC.channelFreq));
+    memcpy(LMIC.channelDrMap, session.channelDrMap, sizeof(LMIC.channelDrMap));
+    LMIC.channelMap = session.channelMap;
+    LMIC.seqnoUp = session.seqnoUp;
+    LMIC.seqnoDn = session.seqnoDn;
+    LMIC.dn2Dr = session.dn2Dr;
+    LMIC.dn2Freq = session.dn2Freq;
+    LMIC.rxDelay = session.rxDelay;
+    LMIC.rx1DrOffset = session.rx1DrOffset;
+    LMIC_setDrTxpow(session.datarate, session.adrTxPow);
+    LMIC.adrAckReq = session.adrAckReq;
+}
 
 constexpr uint8_t QUEUE_ERROR_GROUP_COUNT = 5U;
 
@@ -219,9 +321,20 @@ bool loraBegin()
 #endif
     LMIC_setClockError(MAX_CLOCK_ERROR / 100); // 1% clock error tolerance
     lmicReady = true;
-    loraJoined = false;
     loraTxPending = false;
     loraTxComplete = false;
+    loraSessionRestored = loraSessionUsable();
+    if (loraSessionRestored)
+    {
+        restoreLoraSession();
+        loraJoined = true;
+        Serial.printf("[LORA] Session restored | DevAddr %08lX | uplink counter %lu\n",
+                      static_cast<unsigned long>(LMIC.devaddr),
+                      static_cast<unsigned long>(LMIC.seqnoUp));
+        return true;
+    }
+    forgetLoraSession();
+    loraJoined = false;
     LMIC_startJoining();
     SENNSE_DEBUG_PRINTLN("[LoRa] Joining...");
     return true;
@@ -247,6 +360,13 @@ void loraEnd()
 {
     if (lmicReady)
     {
+        // Keep the session (and its frame counters) for the next wake-up,
+        // unless LMIC decided to rejoin (link dead).
+        if (loraJoined && (LMIC.opmode & (OP_JOINING | OP_UNJOIN | OP_REJOIN)) == 0U &&
+            LMIC.devaddr != 0U)
+            saveLoraSession();
+        else
+            forgetLoraSession();
         os_radio(RADIO_RST);
         os_clearCallback(&LMIC.osjob);
         pinMode(LORA_LOCAL_PINMAP.nss, OUTPUT);
@@ -340,6 +460,7 @@ void onEvent(ev_t ev)
     case EV_JOINED:
         Serial.println("[LORA] Join: OK");
         loraJoined = true;
+        saveLoraSession();
         break;
     case EV_JOIN_FAILED:
         Serial.println("[LORA] Join: FAILED");
@@ -348,6 +469,9 @@ void onEvent(ev_t ev)
     case EV_REJOIN_FAILED:
         Serial.println("[LORA] Rejoin: FAILED");
         LMIC_startJoining();
+        break;
+    case EV_LINK_DEAD:
+        Serial.println("[LORA] No answer from the network for many uplinks (link dead)");
         break;
     case EV_TXCOMPLETE:
         // Local completion of the unconfirmed TX/RX procedure; not a remote ACK.

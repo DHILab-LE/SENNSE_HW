@@ -9,6 +9,7 @@
 #include "logging.h"
 #include "phase_timing.h"
 #include "sd_card.h"
+#include "config.h"
 #include "telemetry_record.h"
 
 namespace SdLog
@@ -203,6 +204,8 @@ void pruneIfNeeded(const char *currentMonth)
 
 void addEvent(const Data &data, Event event, const char *transport)
 {
+    if (!deviceConfig.sdLogEnabled)
+        return;
     if (pendingCount >= MAX_EVENTS_PER_CYCLE)
     {
         ++droppedEvents;
@@ -218,6 +221,11 @@ void addEvent(const Data &data, Event event, const char *transport)
 }
 } // namespace
 
+// The board has no card-detect line: a failed mount costs about 0.64 s.
+// When the record could not be logged, the delivery log of the same cycle does
+// not try the card again (the card is checked again at the next wake-up).
+static bool cardMissingThisCycle = false;
+
 bool logRecord(Data &data)
 {
     PHASE_SCOPE(SdLog);
@@ -226,9 +234,17 @@ bool logRecord(Data &data)
     data.sdUsedKiloBytes = 0.0;
     data.sdTotalKiloBytes = 0.0;
 
+    if (!deviceConfig.sdLogEnabled)
+    {
+        // Disabled in the settings: the card is never powered.
+        cardMissingThisCycle = true;
+        return false;
+    }
+
     PHASE_BEGIN(SdMount);
     const bool mounted = sdInitOnDemand();
     PHASE_END(SdMount);
+    cardMissingThisCycle = !mounted;
     if (!mounted)
     {
         Serial.println("[SD] Card unavailable; record not logged");
@@ -352,6 +368,15 @@ void flushDeliveryEvents()
     if (droppedEvents > 0U)
         Serial.printf("[SD][WARNING] %lu delivery event(s) not logged (cycle limit)\n",
                       static_cast<unsigned long>(droppedEvents));
+
+    if (cardMissingThisCycle)
+    {
+        SENNSE_DEBUG_PRINTF("[SD] Card unavailable; %u delivery event(s) not logged\n",
+                            static_cast<unsigned>(pendingCount));
+        pendingCount = 0U;
+        droppedEvents = 0U;
+        return;
+    }
 
     PHASE_BEGIN(SdMount);
     const bool mounted = sdInitOnDemand() && sdEnsureDirectory(LOG_DIRECTORY);

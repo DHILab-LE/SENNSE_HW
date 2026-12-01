@@ -1,0 +1,91 @@
+# Changelog
+
+All firmware releases of the SENNSE node, newest first. Versions are compared by ThingsBoard as string prefixes, so no version may be a prefix of another (see [TECHNICAL_REFERENCE.md](TECHNICAL_REFERENCE.md)).
+
+Source history in git: the initial commit is 0.0.2 with WPA2-Enterprise support. Releases 0.0.3 to 0.0.17 were developed and deployed without commits, so their sources are not in the history: their changes are summarized below and reach the repository together with 0.0.18. Cumulative patches of those stages are kept in [docs/](docs/) for reference.
+
+Builds that were never releases: `0.0.9-wrap` (clock test), `phase-0.0.14` and `phase-0.0.15` (phase timing measurements), `m-0.0.18` (one-off migration of the four installed nodes to the production server; not kept, because it contained device tokens).
+
+## 0.0.18 (2026-12-01)
+
+- New setting `sdLogEnabled` (NVS schema 6, migration from schema 5): the local history on the microSD card can be switched off from the portal ("Local history on the microSD card") or with the shared attribute of the same name. When off, the card is never powered.
+- `sdLogEnabled` published as a client attribute.
+- Deployed by OTA on the four installed nodes.
+
+## 0.0.17 (2026-11-30)
+
+- Battery presence detection: a cell is present when the fuel gauge is valid and reads at least 2.5 V; on external power at 4.10 V or more the reading is ambiguous and the firmware briefly disables charging (at most 1.5 s, at most once an hour) to see whether the gauge keeps reading a cell.
+- Without a cell, `batteryPresent` is false and voltage, state of charge and rate are sent as 0.
+
+## 0.0.16 (2026-11-30)
+
+- Node identifier `SENNSE-XXXX` (last two bytes of the Wi-Fi MAC address) in the start-up banner and as the `nodeId` attribute; the same name is used for the setup portal network.
+- Fixed: when Ethernet was skipped, the attributes reported `connectionType = Ethernet` with an empty MAC and IP address, and the console showed an `esp_eth_ioctl` error. Each transport attempt now sets the current connection.
+
+## 0.0.15 (2026-11-29)
+
+- Shorter cycles, from phase-by-phase measurements: no pauses when switching Wi-Fi off, no second microSD mount when the card is missing, shorter MQTT flush. Transmission cycle 7.9 s to 5.0 s; first cycle after start-up 18.8 s to 15.1 s.
+
+## 0.0.14 (2026-11-28)
+
+- Fast Wi-Fi reconnection after deep sleep with the access point's BSSID and channel kept in RTC memory; the Wi-Fi driver no longer rewrites its copy in NVS.
+- Removed fixed pauses in the queue upload, before the server connection and in the association polling. Transmission cycle 10 s to 8 s.
+
+## 0.0.12 and 0.0.13 (2026-11-28)
+
+- Fuel gauge temperature compensation (RCOMP) using the BME688 temperature.
+- Charge restart threshold raised from 4.0 V to 4.18 V, so a charge stopped by the safety timer in the constant-voltage phase is completed.
+- Ethernet without link is skipped by the following transmissions and retried about once an hour (only when Wi-Fi or LoRaWAN is configured).
+- Without a ThingsBoard client the node goes to deep sleep instead of staying awake.
+- Removed a log line printed at every cycle for a reserved PoE power domain.
+
+## 0.0.11 (2026-11-28)
+
+- The first cycle after a start-up (not a deep-sleep wake-up) transmits at once instead of after a full transmission interval.
+
+## 0.0.10 (2026-11-28)
+
+- Factory reset with the USER button also in short cycles: the node waits for the button to be released before deep sleep, so the 5-second count is no longer restarted by an immediate wake-up.
+
+## 0.0.9 (2026-11-28)
+
+- Status LED signals for reset and portal: white while the button is held, red flashes when the reset starts, magenta blinking while the portal is active, green after saving.
+- Recursive mutex around the power-domain register shared by the button task and the main loop.
+- Explicit answers to captive-portal checks.
+
+## 0.0.7 and 0.0.8 (2026-11-28)
+
+- LoRaWAN session kept in RTC memory and restored after deep sleep, instead of a new OTAA join at every transmission; a new join after a start-up, after a key change or when the stack asks for it.
+- New setup portal: SENNSE and CNR-ISPC logos, node summary, list of visible Wi-Fi networks, Enterprise and LoRaWAN fields only when needed, send interval in minutes, summary page. Open access point without login (0.0.8), active only during onboarding and closed after 15 minutes without clients. Secrets are never sent back to the page.
+- NTP request as soon as the node has an address, and a wait at the end of the session only when the clock is not reliable or was synchronized more than 6 hours earlier.
+
+## 0.0.6 (2026-11-28)
+
+- Binary records with CRC32 in the NVS transmission queue (155 bytes instead of up to 1,411 bytes of JSON), queue schema 5; old JSON records are still read.
+
+## 0.0.5 (2026-11-28)
+
+- System time is used only after an SNTP synchronization since the last start-up; until then records carry no timestamp (after an OTA update samples were dated 2019).
+- BSEC clock restarted after every start-up that is not a deep-sleep wake-up.
+- A session starts at the transmission interval even when the current sample is invalid, so a node with a faulty sensor still receives OTA updates.
+- Device attributes sent in one message and only when changed; LoRaWAN AppKey no longer published; OTA window only when another version is assigned; Ethernet without link gives up after 6 s.
+
+## 0.0.4 (2026-11-28)
+
+- BSEC clock fixes: offsets in RTC memory reset after a software restart (an OTA update had moved the RTC variables), and a 64-bit clock so that BSEC keeps measuring after 49.7 days of continuous operation.
+
+## 0.0.3 (2026-11-28)
+
+- Charger safety timer set to 12 hours, and automatic charge restart (at most once an hour) when the charger stops with external power present, normal thermistor and the cell between 2.5 V and 4.0 V.
+
+## Before 0.0.3 (2026-11-27 and 2026-11-28, still reported as 0.0.2)
+
+- Partition table with two 1920 KB OTA slots and a 128 KB SPIFFS (`partitions_sennse.csv`).
+- BSEC in ultra-low-power mode with a fixed 300-second sampling interval; BSEC state kept in RTC memory and saved to NVS every 6 hours, with its clock.
+- NVS transmission queue as a ring buffer; Wi-Fi association retried only when the network, not the server, fails.
+- Dead code removal; fixed the "Max Message Size" portal field, which never reached the device.
+- Portal: "Show password" option and diagnostic log of the Enterprise credentials (lengths and flags only, never the password).
+
+## 0.0.2 (initial commit)
+
+- Original firmware with WPA2-Enterprise Wi-Fi (PEAP and TTLS with MSCHAPv2, optional CA certificate), configuration schema 5.

@@ -21,15 +21,22 @@ static constexpr uint32_t MAX_BUFFERED_READINGS = 5;
 static constexpr const char* DATA_BUFFER_NAMESPACE = "data_buffer";
 static constexpr const char* DATA_BUFFER_SCHEMA_KEY = "schema";
 
-// The backlog is a circular queue of MAX_BUFFERED_READINGS slots ("d0".."d4"):
+// The backlog is a circular queue of MAX_BUFFERED_READINGS slots:
 // "head" is the slot of the oldest record and "count" the number of records.
 // Adding or removing records rewrites one slot and one index, never the whole
 // queue (NVS wear). A backlog written before "head" existed has head = 0,
 // which is the same linear layout.
+// A slot holds a binary record in "bN" (schema 5) or, if written by older
+// firmware, a JSON record in "dN". Writing a slot removes its JSON key.
 static constexpr const char* BUFFER_HEAD_KEY = "head";
 static constexpr const char* BUFFER_COUNT_KEY = "count";
 
 static void slotKey(uint32_t slot, char (&key)[8])
+{
+    snprintf(key, sizeof(key), "b%u", static_cast<unsigned>(slot % MAX_BUFFERED_READINGS));
+}
+
+static void jsonSlotKey(uint32_t slot, char (&key)[8])
 {
     snprintf(key, sizeof(key), "d%u", static_cast<unsigned>(slot % MAX_BUFFERED_READINGS));
 }
@@ -65,13 +72,26 @@ uint32_t nextRecordSequence()
     return stored ? sequence : 0U;
 }
 
-static bool clearBufferRecords(Preferences &prefs)
+static bool removeBinaryRecords(Preferences &prefs)
 {
     bool cleared = true;
     for (uint32_t i = 0U; i < MAX_BUFFERED_READINGS; ++i)
     {
         char key[8];
-        snprintf(key, sizeof(key), "d%u", static_cast<unsigned>(i));
+        slotKey(i, key);
+        if (prefs.isKey(key) && !prefs.remove(key))
+            cleared = false;
+    }
+    return cleared;
+}
+
+static bool clearBufferRecords(Preferences &prefs)
+{
+    bool cleared = removeBinaryRecords(prefs);
+    for (uint32_t i = 0U; i < MAX_BUFFERED_READINGS; ++i)
+    {
+        char key[8];
+        jsonSlotKey(i, key);
         if (prefs.isKey(key) && !prefs.remove(key))
             cleared = false;
     }
@@ -103,7 +123,9 @@ static bool ensureBufferSchema()
     for (uint32_t i = 0U; i < MAX_BUFFERED_READINGS; ++i)
     {
         char key[8];
-        snprintf(key, sizeof(key), "d%u", static_cast<unsigned>(i));
+        jsonSlotKey(i, key);
+        hasRecordKeys = hasRecordKeys || prefs.isKey(key);
+        slotKey(i, key);
         hasRecordKeys = hasRecordKeys || prefs.isKey(key);
     }
 
@@ -118,7 +140,15 @@ static bool ensureBufferSchema()
     }
     if (action == DataBufferRecord::SchemaAction::PRESERVE)
     {
-        // Older readable schema: keep the backlog, records are converted when read.
+        // Older readable schema: keep the backlog, records are converted when
+        // read. Binary records present now were left by this firmware before
+        // an older one ran (which writes JSON only): they are stale.
+        if (!removeBinaryRecords(prefs))
+        {
+            prefs.end();
+            SENNSE_DEBUG_PRINTLN("[BUFFER][ERROR] Could not remove stale binary records");
+            return false;
+        }
         Serial.printf("[BUFFER] Backlog kept (schema %u -> %u)\n",
                       static_cast<unsigned>(storedVersion),
                       static_cast<unsigned>(DataBufferRecord::SCHEMA_VERSION));
@@ -177,14 +207,8 @@ static bool bufferReading(const Data& data) {
     if (!ensureBufferSchema())
         return false;
 
-    char jsonStr[DataBufferRecord::JSON_TEXT_CAPACITY];
-    size_t len = 0U;
-    if (!DataBufferRecord::serialize(data, jsonStr, sizeof(jsonStr), len))
-        len = 0U;
-    if (len == 0) {
-        SENNSE_DEBUG_PRINTLN("[BUFFER] Failed to serialize reading for buffer");
-        return false;
-    }
+    uint8_t record[DataBufferRecord::BINARY_RECORD_SIZE];
+    DataBufferRecord::serializeBinary(data, record);
 
     // The oldest record leaves the queue when it is full; it remains on the
     // microSD card only.
@@ -203,10 +227,15 @@ static bool bufferReading(const Data& data) {
     const bool overflow = count >= MAX_BUFFERED_READINGS;
 
     // Full queue: the new record takes the oldest slot and head moves on.
+    const uint32_t slot = overflow ? head : head + count;
     char key[8];
-    slotKey(overflow ? head : head + count, key);
-    const bool stored = prefs.putString(key, jsonStr) > 0;
+    slotKey(slot, key);
+    const bool stored = prefs.putBytes(key, record, sizeof(record)) == sizeof(record);
     if (stored) {
+        char jsonKey[8];
+        jsonSlotKey(slot, jsonKey);
+        if (prefs.isKey(jsonKey))
+            prefs.remove(jsonKey);
         if (overflow)
             prefs.putUInt(BUFFER_HEAD_KEY, (head + 1U) % MAX_BUFFERED_READINGS);
         else
@@ -247,21 +276,32 @@ bool getBufferedReading(uint32_t index, Data& data, int64_t& timestamp) {
     if (!beginPreferencesReadOnlyIfPresent(prefs, DATA_BUFFER_NAMESPACE))
         return false;
 
+    const uint32_t slot = readHead(prefs) + index;
     char key[8];
-    slotKey(readHead(prefs) + index, key);
-    String jsonStr = prefs.getString(key, "");
-    prefs.end();
-    
-    if (jsonStr.length() == 0) {
-        return false;
-    }
-    
+    slotKey(slot, key);
     Data decoded{};
     const char *reason = nullptr;
-    if (!DataBufferRecord::deserialize(jsonStr.c_str(), jsonStr.length(), decoded, &reason))
+    bool ok = false;
+    if (prefs.isKey(key))
     {
-        SENNSE_DEBUG_PRINTF("[BUFFER][ERROR] V2 record %u rejected: %s\n",
-                            static_cast<unsigned>(index), reason != nullptr ? reason : "UNKNOWN");
+        uint8_t record[DataBufferRecord::BINARY_RECORD_SIZE];
+        const size_t length = prefs.getBytes(key, record, sizeof(record));
+        prefs.end();
+        ok = DataBufferRecord::deserializeBinary(record, length, decoded, &reason);
+    }
+    else
+    {
+        // Record written by older firmware.
+        jsonSlotKey(slot, key);
+        String jsonStr = prefs.getString(key, "");
+        prefs.end();
+        ok = jsonStr.length() > 0 &&
+             DataBufferRecord::deserialize(jsonStr.c_str(), jsonStr.length(), decoded, &reason);
+    }
+    if (!ok)
+    {
+        Serial.printf("[BUFFER][ERROR] Record %u rejected: %s\n",
+                      static_cast<unsigned>(index), reason != nullptr ? reason : "EMPTY");
         return false;
     }
 
@@ -343,10 +383,7 @@ bool sendTelemetryRecord(const Data& data, TelemetryRecord::Origin origin,
                         static_cast<unsigned>(jsonLength),
                         origin == TelemetryRecord::Origin::Buffered ? "buffered" : "live");
     if (origin == TelemetryRecord::Origin::Buffered)
-    {
         tb->loop();
-        delay(50);
-    }
     return true;
 }
 
@@ -375,7 +412,6 @@ uint32_t sendBufferedReadings(const char* connectionType) {
     for (uint32_t i = 0; i < count; i++) {
         // Service the MQTT client before each publish to keep the session alive.
         tb->loop();
-        delay(50);
         
         // Re-check connection before each send
         if (!tb->connected()) {
@@ -397,9 +433,9 @@ uint32_t sendBufferedReadings(const char* connectionType) {
             successCount++;
             SENNSE_DEBUG_PRINTF("[BUFFER] Sent buffered reading %u/%u\n", i + 1, count);
             
-            // Process loop after successful send and add delay for network stability
+            // Each publish is written to the TCP socket synchronously: no pause is
+            // needed between records (0.0.13 and earlier waited 300 ms per record).
             tb->loop();
-            delay(200);  // Give network time to settle between sends
         } else {
             SENNSE_DEBUG_PRINTF("[BUFFER] Failed to send buffered reading %u/%u\n", i + 1, count);
             failCount += (count - i);

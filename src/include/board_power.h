@@ -64,6 +64,23 @@ inline uint8_t domainMask(Domain domain)
 constexpr uint8_t SUPPLY_STATUS_MASK = TCA6408::pinMask(7U);
 
 /**
+ * @brief Serializes power-domain and status-LED changes between tasks.
+ *
+ * Recursive: set() may turn the LED off and StatusLed::set() may switch the
+ * LED domain. Held by begin(), set(), allOff() and StatusLed; the USER button
+ * task drives the LED while the main loop switches sensor domains, and set()
+ * rewrites a cached output register.
+ */
+class Lock
+{
+public:
+    Lock();
+    ~Lock();
+    Lock(const Lock &) = delete;
+    Lock &operator=(const Lock &) = delete;
+};
+
+/**
  * @brief Configures the expander with every domain off and verifies it.
  * @return true when the expander responds and the read-back matches.
  */

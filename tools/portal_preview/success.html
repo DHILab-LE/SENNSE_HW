@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SENNSE node setup</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="page">
+  <header class="brand">
+    <img src="logo.svg" alt="SENNSE">
+    <p>Node setup</p>
+  </header>
+
+  <section class="card">
+    <h2>Settings saved</h2>
+    <p class="hint">The node restarts and starts measuring. This page closes when the setup network disappears.</p>
+    <dl class="summary">
+      <div><dt>Wi-Fi</dt><dd>Home-WiFi &middot; WPA2 Personal</dd></div>
+      <div><dt>IP address</dt><dd>Automatic (DHCP)</dd></div>
+      <div><dt>Platform server</dt><dd>platform.example.org</dd></div>
+      <div><dt>Port</dt><dd>1883</dd></div>
+      <div><dt>Device token</dt><dd>Saved</dd></div>
+      <div><dt>Send every</dt><dd>10 minutes</dd></div>
+      <div><dt>LoRaWAN</dt><dd>Off</dd></div>
+      <div><dt>External sensors</dt><dd>Off</dd></div>
+    </dl>
+  </section>
+
+  <section class="card center">
+    <p class="hint" style="margin:0">Restarting in</p>
+    <p class="big"><span id="count">10</span> s</p>
+    <p class="hint" style="margin:0">To change the settings later, hold the button for 5 seconds to reset the node.</p>
+  </section>
+
+  <footer class="foot">
+    <img src="logo_cnr_ispc.svg" alt="CNR - Istituto di Scienze del Patrimonio Culturale">
+    <p>Node SENNSE-3F2A &middot; firmware 0.0.7</p>
+  </footer>
+</main>
+</body>
+</html>

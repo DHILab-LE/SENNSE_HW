@@ -36,6 +36,19 @@ enum class Color : uint8_t
  * powered, because 0x45 then belongs to the external light sensor.
  */
 bool set(Color color);
+
+/**
+ * @brief Shows @p color with priority over set() (setup portal, button
+ * feedback) until clearOverride().
+ *
+ * While an override is active, set() only records the colour it is asked
+ * for; set(Color::OFF) still switches the LED off (deep sleep) and ends the
+ * override. Safe from any task.
+ */
+bool setOverride(Color color);
+
+/** @brief Ends the override and shows the colour last requested with set(). */
+void clearOverride();
 } // namespace StatusLed
 
 #endif // LED_CONTROLLER_H

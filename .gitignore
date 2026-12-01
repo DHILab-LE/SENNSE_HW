@@ -12,6 +12,17 @@ logs/
 
 # macOS
 .DS_Store
+ota_test/
+
+# Local secrets. Not used by the firmware since 0.0.8 (open setup portal);
+# kept ignored so that an old copy with a password is never committed.
+src/include/secrets.h
+
+# Local credentials for bench probes; never committed or distributed
+local/
+
+# Python bytecode caches
+__pycache__/
 
 # Local working notes for the coding assistant (not distributed)
 CLAUDE.md

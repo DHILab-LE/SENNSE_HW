@@ -6,28 +6,58 @@
 #include <ArduinoJson.h>
 #include <array>
 #include <string.h>
+#include <WiFi.h>
+#include <esp_sleep.h>
+#include <rom/crc.h>
 
 #include "config.h"
+#include "network.h"
 #include "thingsboard_client.h"
 
 
 namespace
 {
 static volatile bool sharedAttrReceived = false;
+// Firmware assigned on the server, read with the shared attributes.
+static char assignedFwTitle[sizeof(DeviceConfig::firmwareTitle)] = "";
+static char assignedFwVersion[sizeof(DeviceConfig::firmwareVersion)] = "";
+
+// CRC of the last device attributes published, so that unchanged attributes
+// are not sent again. RTC memory is trusted only after a deep-sleep wake-up
+// (a new image may place it elsewhere), so every other boot publishes once.
+RTC_DATA_ATTR static uint32_t publishedAttributesCrc = 0U;
+RTC_DATA_ATTR static bool publishedAttributesValid = false;
+RTC_DATA_ATTR static uint32_t reportedFirmwareCrc = 0U;
+RTC_DATA_ATTR static bool reportedFirmwareValid = false;
+
+void forgetPublishedStateAfterColdBoot()
+{
+    static bool checked = false;
+    if (checked)
+        return;
+    checked = true;
+    const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    if (cause != ESP_SLEEP_WAKEUP_TIMER && cause != ESP_SLEEP_WAKEUP_EXT0)
+    {
+        publishedAttributesValid = false;
+        reportedFirmwareValid = false;
+    }
+}
 
 void processSharedAttributes(JsonObjectConst const &data)
 {
     Serial.println("[TB] Received shared attributes from server:");
     bool configChanged = false;
 
+    strlcpy(assignedFwTitle, data["fw_title"] | "", sizeof(assignedFwTitle));
+    strlcpy(assignedFwVersion, data["fw_version"] | "", sizeof(assignedFwVersion));
+
     // Process each attribute and update local config if different
-    if (data.containsKey("baseIntervalSeconds")) {
-        uint32_t val = data["baseIntervalSeconds"].as<uint32_t>();
-        if (val >= 1 && val <= 86400 && val != deviceConfig.baseIntervalSeconds) {
-            Serial.printf("  baseIntervalSeconds: %u -> %u\n", deviceConfig.baseIntervalSeconds, val);
-            deviceConfig.baseIntervalSeconds = val;
-            configChanged = true;
-        }
+    if (data.containsKey("baseIntervalSeconds") &&
+        data["baseIntervalSeconds"].as<uint32_t>() != SAMPLE_INTERVAL_SECONDS) {
+        // Fixed by the BSEC2 ULP mode; a different server value is ignored.
+        Serial.printf("  baseIntervalSeconds ignored: fixed at %u s (BSEC2 ULP)\n",
+                      static_cast<unsigned>(SAMPLE_INTERVAL_SECONDS));
     }
 
     if (data.containsKey("dataSendEvery")) {
@@ -57,6 +87,18 @@ void processSharedAttributes(JsonObjectConst const &data)
                 deviceConfig.connectionPriority ? "true" : "false",
                 val ? "true" : "false");
             deviceConfig.connectionPriority = val;
+            configChanged = true;
+        }
+    }
+
+    if (data.containsKey("sdLogEnabled"))
+    {
+        const bool value = data["sdLogEnabled"].as<bool>();
+        if (value != deviceConfig.sdLogEnabled)
+        {
+            Serial.printf("  sdLogEnabled: %s -> %s\n",
+                          deviceConfig.sdLogEnabled ? "true" : "false", value ? "true" : "false");
+            deviceConfig.sdLogEnabled = value;
             configChanged = true;
         }
     }
@@ -171,18 +213,82 @@ void publishConfigAttributes()
 {
     if (!tb || !tb->connected())
         return;
-    tb->sendAttributeData("bmeCalibrationMode", deviceConfig.bmeCalibrationMode);
-    tb->sendAttributeData("connectionPriority", deviceConfig.connectionPriority);
-    tb->sendAttributeData("externalSensorsEnabled", deviceConfig.externalSensorsEnabled);
-    tb->sendAttributeData("baseIntervalSeconds", deviceConfig.baseIntervalSeconds);
-    tb->sendAttributeData("dataSendEvery", deviceConfig.dataSendEvery);
-    tb->sendAttributeData("loraEnabled", deviceConfig.loraEnabled);
-    tb->sendAttributeData("loraAppPort", deviceConfig.loraAppPort);
-    tb->sendAttributeData("loraAppKey", deviceConfig.loraAppKey);
-    tb->sendAttributeData("loraDevEUI", deviceConfig.loraDevEUI);
-    tb->sendAttributeData("loraAppEUI", deviceConfig.loraAppEUI);
-    String ipStr = deviceConfig.staticIP.toString();
-    tb->sendAttributeData("staticIP", ipStr.c_str());
+
+    forgetPublishedStateAfterColdBoot();
+
+    // One message instead of one per key. The LoRa AppKey is a secret and is
+    // not published.
+    StaticJsonDocument<768> doc;
+    doc["nodeId"] = nodeIdentifier();
+    doc["macAddress"] = getNetworkMAC();
+    doc["connectionType"] = getConnectionTypeString();
+    doc["ipAddress"] = getNetworkIP();
+    doc["bmeCalibrationMode"] = deviceConfig.bmeCalibrationMode;
+    doc["connectionPriority"] = deviceConfig.connectionPriority;
+    doc["externalSensorsEnabled"] = deviceConfig.externalSensorsEnabled;
+    doc["sdLogEnabled"] = deviceConfig.sdLogEnabled;
+    doc["baseIntervalSeconds"] = deviceConfig.baseIntervalSeconds;
+    doc["dataSendEvery"] = deviceConfig.dataSendEvery;
+    doc["loraEnabled"] = deviceConfig.loraEnabled;
+    doc["loraAppPort"] = deviceConfig.loraAppPort;
+    doc["loraDevEUI"] = deviceConfig.loraDevEUI;
+    doc["loraAppEUI"] = deviceConfig.loraAppEUI;
+    doc["staticIP"] = deviceConfig.staticIP.toString();
+    doc["firmwareVersion"] = deviceConfig.firmwareVersion;
+    char json[768];
+    const size_t length = serializeJson(doc, json, sizeof(json));
+    const uint32_t crc = crc32_le(0U, reinterpret_cast<const uint8_t *>(json), length);
+
+    // The signal strength changes at every session: sent on its own.
+    if (current_connection == WIFI)
+        tb->sendAttributeData("wifiRSSI", WiFi.RSSI());
+
+    if (publishedAttributesValid && crc == publishedAttributesCrc)
+        return;
+    if (length == 0U || length >= sizeof(json) - 1U || !tb->sendAttributeString(json))
+    {
+        Serial.println("[TB] Device attributes: send FAILED");
+        return;
+    }
+    publishedAttributesCrc = crc;
+    publishedAttributesValid = true;
+    Serial.printf("[TB] Device attributes published (%u bytes)\n", static_cast<unsigned>(length));
+}
+
+bool firmwareUpdateOffered()
+{
+    // Unknown (no answer): let the OTA module ask the server itself.
+    if (!sharedAttrReceived)
+        return true;
+    return assignedFwVersion[0] != '\0' &&
+           strcmp(assignedFwTitle, deviceConfig.firmwareTitle) == 0 &&
+           strcmp(assignedFwVersion, deviceConfig.firmwareVersion) != 0;
+}
+
+void reportFirmwareUpToDate()
+{
+    if (!tb || !tb->connected())
+        return;
+    // Same keys the OTA module sends after a check, so that ThingsBoard closes
+    // an update once the new image runs. Sent again only when the assignment
+    // changes or after a boot that is not a deep-sleep wake-up.
+    forgetPublishedStateAfterColdBoot();
+    const uint32_t crc = crc32_le(0U, reinterpret_cast<const uint8_t *>(assignedFwVersion),
+                                  strlen(assignedFwVersion));
+    if (reportedFirmwareValid && crc == reportedFirmwareCrc)
+        return;
+    const bool runningAssigned = strcmp(assignedFwTitle, deviceConfig.firmwareTitle) == 0 &&
+                                 strcmp(assignedFwVersion, deviceConfig.firmwareVersion) == 0;
+    char json[128];
+    snprintf(json, sizeof(json),
+             "{\"current_fw_title\":\"%s\",\"current_fw_version\":\"%s\"%s}",
+             deviceConfig.firmwareTitle, deviceConfig.firmwareVersion,
+             runningAssigned ? ",\"fw_state\":\"UPDATED\"" : "");
+    if (tb->sendTelemetryString(json))
+    {
+        reportedFirmwareCrc = crc;
+        reportedFirmwareValid = true;
+    }
 }
 
 void syncSharedAttributes()
@@ -192,9 +298,11 @@ void syncSharedAttributes()
 
     Serial.println("[TB] Requesting shared attributes from server...");
     sharedAttrReceived = false;
+    assignedFwTitle[0] = '\0';
+    assignedFwVersion[0] = '\0';
 
     // List of shared attributes we want to sync - must match MAX_SHARED_ATTRS
-    constexpr size_t MAX_SHARED_ATTRS = 14U;
+    constexpr size_t MAX_SHARED_ATTRS = THINGSBOARD_MAX_SHARED_ATTRIBUTES;
     constexpr uint64_t ATTR_REQUEST_TIMEOUT_US = 5000U * 1000U; // 5 seconds
     constexpr std::array<const char*, MAX_SHARED_ATTRS> SHARED_ATTRS = {
         "baseIntervalSeconds",
@@ -202,6 +310,7 @@ void syncSharedAttributes()
         "bmeCalibrationMode",
         "connectionPriority",
         "externalSensorsEnabled",
+        "sdLogEnabled",
         "e0Enabled",
         "e1Enabled",
         "hasTwoBME",
@@ -210,7 +319,9 @@ void syncSharedAttributes()
         "loraDevEUI",
         "loraAppEUI",
         "loraAppKey",
-        "staticIP"
+        "staticIP",
+        "fw_title",
+        "fw_version"
     };
 
     // Create callback for attribute request

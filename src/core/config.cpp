@@ -1,5 +1,7 @@
 #include "config.h"
 
+#include <esp_mac.h>
+
 #include <Preferences.h>
 #include <SPIFFS.h>
 #include <ArduinoJson.h>
@@ -14,7 +16,7 @@ const char *CONFIG_NAMESPACE = "device_config";
 const char *SPIFFS_WIFI_CA_FILE = "/wifi_ca.pem";
 bool configLoadedFromSPIFFS = false;
 static constexpr const char *CONFIG_SCHEMA_KEY = "cfgSchema";
-static constexpr uint8_t CONFIG_SCHEMA_VERSION = 5U;
+static constexpr uint8_t CONFIG_SCHEMA_VERSION = 6U;
 static bool configNeedsExternalMigrationSave = false;
 
 namespace
@@ -128,6 +130,36 @@ struct DeviceConfigV4
     uint16_t dataSendEvery;
 };
 
+// Preferences layout of configuration schema 5 (before the microSD log setting).
+struct DeviceConfigV5
+{
+    bool onboardingCompleted;
+    char wifiSSID[32];
+    char wifiPassword[64];
+    IPAddress staticIP;
+    char thingsBoardToken[32];
+    char thingsBoardServer[64];
+    uint16_t thingsBoardPort;
+    uint32_t maxMessageSize;
+    bool loraEnabled;
+    char loraDevEUI[17];
+    char loraAppEUI[17];
+    char loraAppKey[33];
+    uint8_t loraAppPort;
+    bool connectionPriority;
+    bool bmeCalibrationMode;
+    bool externalSensorsEnabled;
+    char firmwareTitle[32];
+    char firmwareVersion[16];
+    uint8_t firmwareFailureRetries;
+    uint16_t firmwarePacketSize;
+    uint32_t baseIntervalSeconds;
+    uint16_t dataSendEvery;
+    uint8_t wifiAuthMode;
+    char wifiEapIdentity[65];
+    char wifiEapUsername[65];
+};
+
 template <typename OldConfig>
 void copyCommonConfig(const OldConfig &old)
 {
@@ -156,6 +188,7 @@ void copyCommonConfig(const OldConfig &old)
     deviceConfig.wifiAuthMode = WIFI_AUTH_MODE_PSK;
     deviceConfig.wifiEapIdentity[0] = '\0';
     deviceConfig.wifiEapUsername[0] = '\0';
+    deviceConfig.sdLogEnabled = DEFAULT_CONFIG.sdLogEnabled;
 }
 
 bool isValidHexField(const char *value, size_t expectedLength)
@@ -204,18 +237,20 @@ const DeviceConfig DEFAULT_CONFIG = {
 
     // Firmware defaults
     "SENNSE", // firmwareTitle
-    "0.0.2", // firmwareVersion
+    "0.0.18", // firmwareVersion
     12,      // firmwareFailureRetries
     4096,    // firmwarePacketSize
 
     // Timing defaults
-    30, // baseIntervalSeconds (30 seconds)
+    SAMPLE_INTERVAL_SECONDS, // baseIntervalSeconds (fixed: BSEC2 ULP period)
     2,  // dataSendEvery (every 2 base intervals)
 
     // WPA2-Enterprise defaults
     WIFI_AUTH_MODE_PSK, // wifiAuthMode
     "",                 // wifiEapIdentity
-    ""                  // wifiEapUsername
+    "",                 // wifiEapUsername
+
+    true                // sdLogEnabled
 };
 
 // Initialize SPIFFS filesystem
@@ -324,6 +359,9 @@ bool loadConfigFromSPIFFS()
         SENNSE_DEBUG_PRINTF("[CONFIG] Migrated older external sensor settings to externalSensorsEnabled=%s\n",
                             deviceConfig.externalSensorsEnabled ? "true" : "false");
 
+    // Missing key (configuration files written before schema 6): log on.
+    deviceConfig.sdLogEnabled = doc["sdLogEnabled"] | DEFAULT_CONFIG.sdLogEnabled;
+
     // Firmware Configuration (always use defaults for version/title)
     strlcpy(deviceConfig.firmwareTitle, DEFAULT_CONFIG.firmwareTitle, sizeof(deviceConfig.firmwareTitle));
     strlcpy(deviceConfig.firmwareVersion, DEFAULT_CONFIG.firmwareVersion, sizeof(deviceConfig.firmwareVersion));
@@ -373,6 +411,7 @@ bool saveConfigToSPIFFS()
     doc["connectionPriority"] = deviceConfig.connectionPriority;
     doc["bmeCalibrationMode"] = deviceConfig.bmeCalibrationMode;
     doc["externalSensorsEnabled"] = deviceConfig.externalSensorsEnabled;
+    doc["sdLogEnabled"] = deviceConfig.sdLogEnabled;
 
     // Firmware Configuration
     doc["firmwareTitle"] = deviceConfig.firmwareTitle;
@@ -459,6 +498,27 @@ bool loadConfig()
         deviceConfig.externalSensorsEnabled = previous.e0Enabled || previous.e1Enabled;
         SENNSE_DEBUG_PRINTF("[CONFIG] Migrated schema 2 e0Enabled/e1Enabled to externalSensorsEnabled=%s\n",
                             deviceConfig.externalSensorsEnabled ? "true" : "false");
+        saveConfig();
+        return true;
+    }
+
+    if (configSchema == 5U && configSize == sizeof(DeviceConfigV5))
+    {
+        DeviceConfigV5 previous{};
+        const size_t bytesRead = prefs.getBytes("config", &previous, sizeof(previous));
+        prefs.end();
+        if (bytesRead != sizeof(previous))
+        {
+            SENNSE_DEBUG_PRINTLN("[CONFIG][ERROR] Failed to read schema 5 Preferences configuration");
+            deviceConfig = DEFAULT_CONFIG;
+            return false;
+        }
+        copyCommonConfig(previous);
+        deviceConfig.externalSensorsEnabled = previous.externalSensorsEnabled;
+        deviceConfig.wifiAuthMode = previous.wifiAuthMode;
+        strlcpy(deviceConfig.wifiEapIdentity, previous.wifiEapIdentity, sizeof(deviceConfig.wifiEapIdentity));
+        strlcpy(deviceConfig.wifiEapUsername, previous.wifiEapUsername, sizeof(deviceConfig.wifiEapUsername));
+        SENNSE_DEBUG_PRINTLN("[CONFIG] Migrated schema 5 configuration (microSD log: on)");
         saveConfig();
         return true;
     }
@@ -621,6 +681,7 @@ void printConfig()
     SENNSE_DEBUG_PRINTF("[CONFIG][INFO] BME calibration mode: %s\n", deviceConfig.bmeCalibrationMode ? "Enabled" : "Disabled");
     SENNSE_DEBUG_PRINTF("[CONFIG][INFO] External sensors: %s\n",
                         deviceConfig.externalSensorsEnabled ? "Enabled" : "Disabled");
+    SENNSE_DEBUG_PRINTF("[CONFIG][INFO] microSD log: %s\n", deviceConfig.sdLogEnabled ? "Enabled" : "Disabled");
     SENNSE_DEBUG_PRINTF("[CONFIG][INFO] Connection priority: %s\n", deviceConfig.connectionPriority ? "ETH -> WiFi -> LoRa" : "ETH -> LoRa -> WiFi");
 }
 
@@ -741,4 +802,16 @@ bool removeWifiCaCert()
     SENNSE_DEBUG_PRINTLN(removed ? "[CONFIG][OK] Wi-Fi CA certificate removed"
                                  : "[CONFIG][ERROR] Failed to remove Wi-Fi CA certificate");
     return removed;
+}
+
+const char *nodeIdentifier()
+{
+    static char id[12] = "";
+    if (id[0] == '\0')
+    {
+        uint8_t mac[6] = {};
+        esp_read_mac(mac, ESP_MAC_WIFI_STA);
+        snprintf(id, sizeof(id), "SENNSE-%02X%02X", mac[4], mac[5]);
+    }
+    return id;
 }

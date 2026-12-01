@@ -8,6 +8,8 @@
 #include "config.h"
 #include "thingsboard_client.h"
 #include <time.h>
+#include <esp_sleep.h>
+#include <esp_sntp.h>
 
 #undef ETH_PHY_ADDR
 #define ETH_PHY_ADDR 0
@@ -49,6 +51,60 @@ void logWiFiDisconnectReason(arduino_event_id_t, arduino_event_info_t info)
                   WiFi.disconnectReasonName(static_cast<wifi_err_reason_t>(reason)));
 }
 
+// ---- Fast reconnect ----
+// After a successful association the AP's BSSID and channel are kept in RTC
+// memory; the next association (after a deep-sleep wake-up) targets that AP
+// directly instead of scanning every channel. If that attempt fails the cache
+// is dropped and the next attempt scans normally (the AP moved or changed
+// channel). The cache is ignored after any boot that is not a deep-sleep
+// wake-up, because RTC memory is not trustworthy then (e.g. after an OTA).
+struct WiFiFastConnect
+{
+    uint32_t magic;
+    uint32_t ssidHash;
+    uint8_t bssid[6];
+    uint8_t channel;
+};
+constexpr uint32_t WIFI_FAST_MAGIC = 0x57464331U; // "WFC1"
+// Association timeout of the targeted attempt for WPA-Personal (normally < 2 s).
+constexpr unsigned long WIFI_FAST_ASSOCIATE_TIMEOUT_MS = 6000UL;
+RTC_DATA_ATTR WiFiFastConnect wifiFast = {};
+bool wifiFastAttempt = false;
+
+uint32_t ssidHash(const char *ssid)
+{
+    uint32_t h = 2166136261U; // FNV-1a
+    for (const char *p = ssid; *p != '\0'; ++p)
+        h = (h ^ static_cast<uint8_t>(*p)) * 16777619U;
+    return h;
+}
+
+bool wifiFastUsable()
+{
+    const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    const bool wake = cause == ESP_SLEEP_WAKEUP_TIMER || cause == ESP_SLEEP_WAKEUP_EXT0;
+    return wake && wifiFast.magic == WIFI_FAST_MAGIC &&
+           wifiFast.ssidHash == ssidHash(deviceConfig.wifiSSID) &&
+           wifiFast.channel >= 1U && wifiFast.channel <= 14U;
+}
+
+void wifiFastRemember()
+{
+    const uint8_t *bssid = WiFi.BSSID();
+    const int32_t channel = WiFi.channel();
+    if (bssid == nullptr || channel < 1 || channel > 14)
+        return;
+    memcpy(wifiFast.bssid, bssid, sizeof(wifiFast.bssid));
+    wifiFast.channel = static_cast<uint8_t>(channel);
+    wifiFast.ssidHash = ssidHash(deviceConfig.wifiSSID);
+    wifiFast.magic = WIFI_FAST_MAGIC;
+}
+
+void wifiFastForget()
+{
+    wifiFast.magic = 0U;
+}
+
 // Starts the station association with the configured security mode.
 // WIFI_STA mode must already be set. Returns false only on a local
 // configuration error; the association result is polled by the caller.
@@ -61,11 +117,18 @@ bool beginWiFiStation()
         reasonLoggerRegistered = true;
     }
 
+    wifiFastAttempt = wifiFastUsable();
+    const int32_t channel = wifiFastAttempt ? wifiFast.channel : 0;
+    const uint8_t *bssid = wifiFastAttempt ? wifiFast.bssid : nullptr;
+    if (wifiFastAttempt)
+        Serial.printf("[WIFI] Fast reconnect: channel %u, BSSID %02X:%02X:%02X:%02X:%02X:%02X\n",
+                      static_cast<unsigned>(channel), bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
+
     if (!isWifiEnterprise())
     {
         // Clear any enterprise state left in the driver by a previous attempt.
         esp_wifi_sta_wpa2_ent_disable();
-        WiFi.begin(deviceConfig.wifiSSID, deviceConfig.wifiPassword);
+        WiFi.begin(deviceConfig.wifiSSID, deviceConfig.wifiPassword, channel, bssid);
         return true;
     }
 
@@ -119,7 +182,8 @@ bool beginWiFiStation()
                       len >= sizeof(deviceConfig.wifiPassword) - 1 ? " (MAX LENGTH: may be truncated)" : "");
     }
     // ca_pem is passed as nullptr: the certificate (if any) was installed above.
-    WiFi.begin(deviceConfig.wifiSSID, method, identity, username, deviceConfig.wifiPassword);
+    WiFi.begin(deviceConfig.wifiSSID, method, identity, username, deviceConfig.wifiPassword,
+               nullptr, nullptr, nullptr, channel, bssid);
     return true;
 }
 
@@ -175,11 +239,29 @@ void scanAfterNoApFound()
     WiFi.scanDelete();
 }
 
-// Waits (up to timeoutMs) for the SNTP time requested with configTime().
-void waitForTimeSync(uint32_t timeoutMs)
+// The system time survives deep sleep through the RTC timer, but after any
+// other boot it can be wrong without looking wrong: an OTA image with a
+// different RTC memory layout reads ESP-IDF's RTC time bookkeeping from the
+// wrong address (a 2019 date on 28/11/2026), and getLocalTime() accepts any
+// year after 2016. The time is therefore trusted only after an SNTP sync in
+// this power-up chain.
+//
+// A session requests the time as soon as the node has an address
+// (requestTimeSync()) and waits for the answer at its end only when needed
+// (completeTimeSync()): the first time after such a boot, and every
+// TIME_RESYNC_PERIOD_S because the RTC slow clock drifts in deep sleep. The
+// answer usually takes more than the 3 s of a normal session.
+RTC_DATA_ATTR static bool systemTimeSynced = false;
+RTC_DATA_ATTR static time_t lastTimeSyncSec = 0;
+static volatile bool sntpAnswered = false;
+static uint32_t sntpRequestMs = 0;
+constexpr time_t TIME_RESYNC_PERIOD_S = 6 * 3600;
+
+static void onSntpSync(struct timeval *tv)
 {
-    struct tm timeInfo;
-    getLocalTime(&timeInfo, timeoutMs);
+    lastTimeSyncSec = tv != nullptr ? tv->tv_sec : time(nullptr);
+    systemTimeSynced = true;
+    sntpAnswered = true;
 }
 
 // Static address: gateway .1, /24 and Cloudflare DNS are assumed.
@@ -226,13 +308,45 @@ bool applyStaticIPWiFi()
     return false;
 }
 
-int getWiFiRSSI()
-{
-    return (current_connection == WIFI) ? WiFi.RSSI() : 0;
-}
-
 bool eventHandlerRegistered = false;
 } // namespace
+
+void beginTimeSync()
+{
+    const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
+    if (cause != ESP_SLEEP_WAKEUP_TIMER && cause != ESP_SLEEP_WAKEUP_EXT0)
+        systemTimeSynced = false;
+    sntp_set_time_sync_notification_cb(onSntpSync);
+    configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+}
+
+bool isSystemTimeSynced()
+{
+    return systemTimeSynced;
+}
+
+void requestTimeSync()
+{
+    sntpAnswered = false;
+    sntpRequestMs = millis();
+    configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+}
+
+void completeTimeSync(uint32_t maxMs)
+{
+    if (sntpRequestMs == 0)
+        return;
+    const time_t now = time(nullptr);
+    const bool needed = !systemTimeSynced || now < lastTimeSyncSec ||
+                        now - lastTimeSyncSec >= TIME_RESYNC_PERIOD_S;
+    while (needed && !sntpAnswered && static_cast<uint32_t>(millis() - sntpRequestMs) < maxMs)
+        delay(20);
+    if (sntpAnswered)
+        Serial.println("[TIME] Clock synchronized (NTP)");
+    else if (needed)
+        Serial.println("[TIME] No answer from the NTP server; samples stay without a timestamp until the next sync");
+    sntpRequestMs = 0;
+}
 
 void WiFiEvent(WiFiEvent_t event)
 {
@@ -301,22 +415,47 @@ void setupNetworkConnection()
     Serial.printf("[ETH] ETH.begin: %s\n", eth_bringup_init_ok ? "OK" : "FAILED");
 }
 
+static bool ethLinkSeen = false;
+
+bool lastEthernetAttemptHadLink()
+{
+    return ethLinkSeen;
+}
+
 bool startEthernetForTransmission(uint32_t timeoutMs)
 {
+    ethLinkSeen = false;
     eth_connected = false;
     eth_bringup_init_ok = false;
     setupNetworkConnection();
     if (!eth_bringup_init_ok)
         return false;
 
+    // Without a cable there is no link: give up after ETHERNET_LINK_TIMEOUT_MS
+    // instead of waiting the whole IP timeout (LAN8720 auto-negotiation takes
+    // about 2-3 s after power-up).
+    constexpr uint32_t ETHERNET_LINK_TIMEOUT_MS = 6000U;
     const uint32_t startMs = millis();
     while (static_cast<uint32_t>(millis() - startMs) < timeoutMs)
     {
+        if (ETH.linkUp())
+            ethLinkSeen = true;
         if (eth_connected && ETH.localIP() != IPAddress(0, 0, 0, 0))
+        {
+            requestTimeSync();
             return true;
+        }
+        if (!ETH.linkUp() && static_cast<uint32_t>(millis() - startMs) >= ETHERNET_LINK_TIMEOUT_MS)
+        {
+            Serial.println("[ETH] No link (cable unplugged?)");
+            return false;
+        }
         delay(20);
     }
-    return eth_connected && ETH.localIP() != IPAddress(0, 0, 0, 0);
+    const bool ready = eth_connected && ETH.localIP() != IPAddress(0, 0, 0, 0);
+    if (ready)
+        requestTimeSync();
+    return ready;
 }
 
 void stopEthernetAfterTransmission()
@@ -368,19 +507,8 @@ bool connectToThingsBoard()
             return false;
         }
 
-        SENNSE_DEBUG_PRINTLN("[NETWORK] Syncing NTP time...");
-        configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
-        delay(500);
-        waitForTimeSync(1000);
-
-        tb->sendAttributeData("macAddress", getNetworkMAC().c_str());
-        tb->sendAttributeData("connectionType", getConnectionTypeString());
-        tb->sendAttributeData("ipAddress", getNetworkIP().c_str());
-        if (current_connection == WIFI)
-            tb->sendAttributeData("wifiRSSI", getWiFiRSSI());
-        tb->sendAttributeData("bmeCalibrationMode", deviceConfig.bmeCalibrationMode);
-        tb->sendAttributeData("connectionPriority", deviceConfig.connectionPriority);
-        tb->sendAttributeData("externalSensorsEnabled", deviceConfig.externalSensorsEnabled);
+        // The time sync was requested when the address was obtained; device
+        // attributes are published by publishConfigAttributes().
         SENNSE_DEBUG_PRINTLN("Connected to ThingsBoard!");
     }
     return true;
@@ -407,8 +535,10 @@ WiFiConnectResult connectWiFiForTransmission()
         delay(500);
     }
 
+    // The station settings come from DeviceConfig at every attempt: do not let
+    // the driver rewrite its own NVS copy (it changes with the fast-reconnect target).
+    WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
-    delay(100);
     if (deviceConfig.staticIP != IPAddress(0, 0, 0, 0))
     {
         const bool ok = applyStaticIPWiFi();
@@ -423,10 +553,12 @@ WiFiConnectResult connectWiFiForTransmission()
 
     const unsigned long wifiStartTime = millis();
     // EAP adds a TLS handshake with the RADIUS server: allow more time.
-    const unsigned long associateTimeoutMs = isWifiEnterprise() ? 25000UL : 15000UL;
+    unsigned long associateTimeoutMs = isWifiEnterprise() ? 25000UL : 15000UL;
+    if (wifiFastAttempt && !isWifiEnterprise())
+        associateTimeoutMs = WIFI_FAST_ASSOCIATE_TIMEOUT_MS;
     while (!wifi_connected && (millis() - wifiStartTime < associateTimeoutMs))
     {
-        delay(500);
+        delay(50);
         SENNSE_DEBUG_PRINT(".");
         if (WiFi.status() == WL_CONNECTED && !wifi_connected)
         {
@@ -439,10 +571,11 @@ WiFiConnectResult connectWiFiForTransmission()
 
     if (wifi_connected)
     {
-        SENNSE_DEBUG_PRINTLN("[NETWORK] WiFi connected for transmission");
-        SENNSE_DEBUG_PRINTF("[NETWORK] Wi-Fi signal: %d dBm\n", WiFi.RSSI());
+        requestTimeSync();
+        wifiFastRemember();
+        Serial.printf("[WIFI] Associated in %lu ms (channel %d, %d dBm)\n",
+                      millis() - wifiStartTime, static_cast<int>(WiFi.channel()), static_cast<int>(WiFi.RSSI()));
         PHASE_BEGIN(CloudConnect);
-        delay(500);
         SENNSE_DEBUG_PRINTLN("[NETWORK] Connecting to ThingsBoard");
 
         for (int attempt = 1; attempt <= 3; attempt++)
@@ -451,12 +584,7 @@ WiFiConnectResult connectWiFiForTransmission()
             if (tb->connect(deviceConfig.thingsBoardServer, deviceConfig.thingsBoardToken, deviceConfig.thingsBoardPort))
             {
                 SENNSE_DEBUG_PRINTLN("Connected to ThingsBoard!");
-                SENNSE_DEBUG_PRINTLN("[NETWORK] Syncing NTP time...");
-                configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
-                delay(500);
-                waitForTimeSync(1000);
                 tb->loop();
-                delay(100);
                 PHASE_END(CloudConnect);
                 return WiFiConnectResult::Ready;
             }
@@ -471,7 +599,13 @@ WiFiConnectResult connectWiFiForTransmission()
     }
 
     Serial.println("[WIFI] Connection: FAILED");
-    if (lastWiFiDisconnectReason == WIFI_REASON_NO_AP_FOUND)
+    if (wifiFastAttempt)
+    {
+        // The next attempt scans all channels.
+        wifiFastForget();
+        Serial.println("[WIFI] Fast reconnect failed; next attempt scans all channels");
+    }
+    if (lastWiFiDisconnectReason == WIFI_REASON_NO_AP_FOUND && !wifiFastAttempt)
         scanAfterNoApFound();
     return WiFiConnectResult::NotAssociated;
 }
@@ -479,20 +613,21 @@ WiFiConnectResult connectWiFiForTransmission()
 void disconnectWiFiForPowerSaving()
 {
     SENNSE_DEBUG_PRINTLN("[NETWORK] Disconnecting WiFi to save power...");
+    // The MQTT session is closed first, so that the server sees a clean
+    // disconnect; the Wi-Fi driver calls below are synchronous and need no
+    // settling pauses (they cost about 2 s per session).
     if (tb && tb->connected())
     {
         SENNSE_DEBUG_PRINTLN("Disconnecting from ThingsBoard...");
         tb->disconnect();
-        delay(500);
+        delay(20);
     }
     if (WiFi.isConnected())
     {
         SENNSE_DEBUG_PRINTLN("Disconnecting WiFi...");
         WiFi.disconnect(true);
-        delay(1000);
     }
     WiFi.mode(WIFI_OFF);
-    delay(500);
     wifi_connected = false;
     SENNSE_DEBUG_PRINTLN("[NETWORK] WiFi disconnected - power saving mode active");
 }

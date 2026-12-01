@@ -1,0 +1,13 @@
+# SENNSE partition table (4 MB flash), from 28/11/2026.
+# Two OTA app slots of 1920 KB (default table: 1280 KB). SPIFFS holds only
+# /config.json and the optional Wi-Fi CA certificate, so it is reduced from
+# 1408 KB to 128 KB. nvs and otadata keep the default offsets, so the stored
+# configuration, BSEC states and the sample queue survive the change.
+# Changing this table requires a USB upload; OTA cannot change it.
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x5000,
+otadata,  data, ota,     0xe000,   0x2000,
+app0,     app,  ota_0,   0x10000,  0x1E0000,
+app1,     app,  ota_1,   0x1F0000, 0x1E0000,
+spiffs,   data, spiffs,  0x3D0000, 0x20000,
+coredump, data, coredump,0x3F0000, 0x10000,

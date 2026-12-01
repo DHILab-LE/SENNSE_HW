@@ -1,0 +1,127 @@
+--- a/src/core/sensors.cpp
++++ b/src/core/sensors.cpp
+@@ -21,6 +21,7 @@
+ #include "bq25186_driver.h"
+ #include "logging.h"
+ #include "preferences_utils.h"
++#include "esp_sleep.h"
+ 
+ static Bsec2 bme;  // Primary BME688 on 0x76 (BSEC2 instance #1)
+ static Bsec2 *bme0 = nullptr;
+@@ -115,6 +116,42 @@
+     return false;
+ }
+ 
++// The BSEC state changes at every acquisition. A copy is kept in RTC memory,
++// which survives deep sleep, and is restored at every timer or button wake-up;
++// NVS is written only every BSEC_NVS_SAVE_PERIOD_S (and the first time), as
++// in the Bosch BSEC2 examples, to limit flash wear. After a power loss or a
++// restart the state is restored from NVS and may be up to that period old.
++static constexpr uint32_t BSEC_NVS_SAVE_PERIOD_S = 6U * 3600U;
++
++struct BsecRtcSlot
++{
++    BsecNvsStateRecord record;     // last exported state (validated like an NVS record)
++    uint32_t secondsSinceNvsSave;  // acquisition time accumulated since the last NVS write
++    bool nvsUpToDateOnce;          // NVS holds a record written or restored since power-up
++};
++
++// One slot per BSEC instance: INTERNAL, E0, E1.
++RTC_DATA_ATTR static BsecRtcSlot bsecRtcSlots[3];
++
++static BsecRtcSlot *bsecRtcSlotFor(const char *nameSpace)
++{
++    if (strcmp(nameSpace, BSEC_NVS_INTERNAL_NAMESPACE) == 0)
++        return &bsecRtcSlots[0];
++    if (strcmp(nameSpace, BSEC_NVS_E0_NAMESPACE) == 0)
++        return &bsecRtcSlots[1];
++    if (strcmp(nameSpace, BSEC_NVS_E1_NAMESPACE) == 0)
++        return &bsecRtcSlots[2];
++    return nullptr;
++}
++
++// RTC memory holds this power-up's data only after a deep-sleep wake-up.
++// After a restart (factory reset, OTA, portal) the NVS copy is used instead.
++static bool bsecRtcCacheUsable()
++{
++    const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
++    return cause == ESP_SLEEP_WAKEUP_TIMER || cause == ESP_SLEEP_WAKEUP_EXT0;
++}
++
+ static Opt3004Driver ambientLight;
+ static Opt3004Driver externalAmbientLight;
+ static bool ambientLightInitialized = false;
+@@ -461,6 +498,21 @@
+         memcpy(record.state, exportBuffer, BSEC_MAX_STATE_BLOB_SIZE);
+         record.stateCrc = bsecCrc32(record.state, BSEC_MAX_STATE_BLOB_SIZE);
+ 
++        BsecRtcSlot *const rtcSlot = bsecRtcSlotFor(nameSpace);
++        if (rtcSlot != nullptr)
++        {
++            rtcSlot->record = record;
++            const uint32_t interval = deviceConfig.baseIntervalSeconds ? deviceConfig.baseIntervalSeconds
++                                                                       : DEFAULT_CONFIG.baseIntervalSeconds;
++            rtcSlot->secondsSinceNvsSave += interval;
++            if (rtcSlot->nvsUpToDateOnce && rtcSlot->secondsSinceNvsSave < BSEC_NVS_SAVE_PERIOD_S)
++            {
++                SENNSE_DEBUG_PRINTF("[%s][RTC] State kept in RTC; NVS write in %lu s\n", label,
++                                    static_cast<unsigned long>(BSEC_NVS_SAVE_PERIOD_S - rtcSlot->secondsSinceNvsSave));
++                return;
++            }
++        }
++
+         Preferences statePrefs;
+         if (!statePrefs.begin(nameSpace, false))
+         {
+@@ -478,6 +530,13 @@
+                           static_cast<unsigned int>(sizeof(record)));
+             return;
+         }
++        if (rtcSlot != nullptr)
++        {
++            rtcSlot->secondsSinceNvsSave = 0U;
++            rtcSlot->nvsUpToDateOnce = true;
++        }
++        Serial.printf("[%s][NVS] State saved to NVS (next write in about %lu h)\n", label,
++                      static_cast<unsigned long>(BSEC_NVS_SAVE_PERIOD_S / 3600U));
+ 
+         SENNSE_DEBUG_PRINTF("[%s][NVS] State saved bytes=%u record=%u addr=0x%02X BSEC=%u.%u.%u.%u configCRC=%08lX stateCRC=%08lX\n",
+                             label, static_cast<unsigned int>(BSEC_MAX_STATE_BLOB_SIZE),
+@@ -512,6 +571,27 @@
+ static BsecStateLoadResult loadBsecState(Bsec2 &sensor, uint8_t address,
+                                          const char *nameSpace, const char *label)
+ {
++    BsecRtcSlot *const rtcSlot = bsecRtcSlotFor(nameSpace);
++    if (rtcSlot != nullptr && bsecRtcCacheUsable())
++    {
++        const char *rtcReason = nullptr;
++        if (bsecStateRecordMatches(rtcSlot->record, sensor, address, &rtcReason))
++        {
++            if (sensor.setState(rtcSlot->record.state) && sensor.status == BSEC_OK)
++            {
++                Serial.printf("[%s] State restored from RTC\n", label);
++                return BsecStateLoadResult::RESTORED;
++            }
++            Serial.printf("[%s][RTC] setState FAILED BSEC=%d; trying the NVS copy\n", label, sensor.status);
++        }
++    }
++    if (rtcSlot != nullptr)
++    {
++        // The NVS copy is the reference from here on.
++        rtcSlot->secondsSinceNvsSave = 0U;
++        rtcSlot->nvsUpToDateOnce = false;
++    }
++
+     Preferences statePrefs;
+     nvs_handle_t nvsHandle;
+     const esp_err_t openStatus = nvs_open(nameSpace, NVS_READONLY, &nvsHandle);
+@@ -586,6 +666,9 @@
+         return BsecStateLoadResult::BSEC_REJECTED;
+     }
+ 
++    if (rtcSlot != nullptr)
++        rtcSlot->nvsUpToDateOnce = true;
++    Serial.printf("[%s] State restored from NVS\n", label);
+     SENNSE_DEBUG_PRINTF("[%s][NVS] State restored bytes=%u addr=0x%02X configCRC=%08lX\n",
+                         label, static_cast<unsigned int>(record.stateSize), address,
+                         static_cast<unsigned long>(record.configurationCrc));
