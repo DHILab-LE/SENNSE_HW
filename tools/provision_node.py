@@ -8,6 +8,11 @@ the generated configuration lives only in a temporary directory.
 
     python3 tools/provision_node.py --port /dev/cu.usbserial-110 \
         --server 192.0.2.10 --token <device token> [--account 1]
+        [--tls] [--mqtt-ca dev_ca.pem]
+
+--tls selects MQTT over TLS (default port 8884). --mqtt-ca installs a custom CA
+(PEM) for the TLS server, e.g. the self-signed CA of a development server; it is
+trusted in addition to the built-in Let's Encrypt roots.
 
 The SPIFFS image replaces the whole partition, including a CA certificate
 saved from the portal.
@@ -38,12 +43,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--port", required=True, help="serial port of the node")
     parser.add_argument("--server", required=True, help="ThingsBoard host")
-    parser.add_argument("--mqtt-port", type=int, default=1883)
+    parser.add_argument("--mqtt-port", type=int, default=None,
+                        help="MQTT port (default 1883, or 8884 with --tls)")
+    parser.add_argument("--tls", action="store_true", help="MQTT over TLS")
+    parser.add_argument("--mqtt-ca", help="custom CA certificate (PEM) for the TLS server")
     parser.add_argument("--token", required=True, help="ThingsBoard device token")
     parser.add_argument("--account", type=int, default=1, choices=(1, 2))
     parser.add_argument("--send-every", type=int, default=2, help="cycles between transmissions")
     parser.add_argument("--pio", default=os.path.expanduser("~/.platformio/penv/bin/pio"))
     args = parser.parse_args()
+    if args.mqtt_port is None:
+        args.mqtt_port = 8884 if args.tls else 1883
+    mqtt_ca = None
+    if args.mqtt_ca:
+        with open(args.mqtt_ca, encoding="ascii") as handle:
+            mqtt_ca = handle.read().strip() + "\n"
+        if "-----BEGIN CERTIFICATE-----" not in mqtt_ca or len(mqtt_ca) > 4096:
+            sys.exit("--mqtt-ca: not a PEM certificate or larger than 4 KB")
 
     defines = read_defines(CREDENTIALS)
     ssid = defines.get("EAP_PROBE_SSID", "")
@@ -63,6 +79,7 @@ def main():
         "thingsBoardToken": args.token,
         "thingsBoardServer": args.server,
         "thingsBoardPort": args.mqtt_port,
+        "thingsBoardTls": args.tls,
         "loraEnabled": False,
         "connectionPriority": True,
         "externalSensorsEnabled": False,
@@ -72,6 +89,9 @@ def main():
     with tempfile.TemporaryDirectory() as data_dir:
         with open(os.path.join(data_dir, "config.json"), "w", encoding="utf-8") as handle:
             json.dump(config, handle)
+        if mqtt_ca:
+            with open(os.path.join(data_dir, "mqtt_ca.pem"), "w", encoding="ascii") as handle:
+                handle.write(mqtt_ca)
         env = dict(os.environ, PLATFORMIO_DATA_DIR=data_dir)
         result = subprocess.run(
             [args.pio, "run", "-e", "esp32_wroom", "-t", "uploadfs", "--upload-port", args.port],
@@ -85,7 +105,8 @@ def main():
         sys.stdout.write(result.stdout[-1500:])
         sys.exit("SPIFFS upload FAILED")
     print(f"Provisioned {args.port}: SSID '{ssid}', PEAP user '{user}', password {len(password)} bytes, "
-          f"server {args.server}:{args.mqtt_port}, send every {args.send_every} cycle(s)")
+          f"server {args.server}:{args.mqtt_port} ({'TLS' if args.tls else 'plain MQTT'}"
+          f"{', custom CA' if mqtt_ca else ''}), send every {args.send_every} cycle(s)")
 
 
 if __name__ == "__main__":

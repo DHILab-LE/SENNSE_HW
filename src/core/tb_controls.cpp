@@ -10,6 +10,7 @@
 #include <esp_sleep.h>
 #include <rom/crc.h>
 
+#include "cloud_transport.h"
 #include "config.h"
 #include "network.h"
 #include "thingsboard_client.h"
@@ -197,6 +198,11 @@ void processSharedAttributes(JsonObjectConst const &data)
         }
     }
 
+    // MQTT transport (TLS, port, server): applied from the next session as a
+    // trial, rolled back automatically if the node cannot connect with it.
+    if (CloudTransport::applyRemoteRequest(data))
+        configChanged = true;
+
     // Save config if any values changed
     if (configChanged) {
         Serial.println("[TB] Shared attributes changed, saving config...");
@@ -235,6 +241,10 @@ void publishConfigAttributes()
     doc["loraAppEUI"] = deviceConfig.loraAppEUI;
     doc["staticIP"] = deviceConfig.staticIP.toString();
     doc["firmwareVersion"] = deviceConfig.firmwareVersion;
+    doc["mqttTls"] = deviceConfig.thingsBoardTls;
+    doc["mqttPort"] = deviceConfig.thingsBoardPort;
+    doc["mqttCa"] = CloudTransport::caSource();
+    doc["mqttTransportStatus"] = CloudTransport::remoteStatus();
     char json[768];
     const size_t length = serializeJson(doc, json, sizeof(json));
     const uint32_t crc = crc32_le(0U, reinterpret_cast<const uint8_t *>(json), length);
@@ -320,6 +330,9 @@ void syncSharedAttributes()
         "loraAppEUI",
         "loraAppKey",
         "staticIP",
+        "mqttTls",
+        "mqttPort",
+        "mqttServer",
         "fw_title",
         "fw_version"
     };

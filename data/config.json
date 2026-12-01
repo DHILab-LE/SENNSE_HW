@@ -9,6 +9,7 @@
   "thingsBoardToken": "",
   "thingsBoardServer": "",
   "thingsBoardPort": 1884,
+  "thingsBoardTls": false,
   "maxMessageSize": 1024,
   "loraEnabled": false,
   "loraDevEUI": "",

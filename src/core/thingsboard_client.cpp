@@ -1,14 +1,11 @@
 #include "thingsboard_client.h"
 
-#include <WiFiClient.h>
+#include "cloud_transport.h"
 #include "ota.h"
 
-namespace
-{
-WiFiClient networkClient;
-} // namespace
-
-Arduino_MQTT_Client mqttClient(networkClient);
+// Created on the plain TCP client; CloudTransport::connect() switches it to
+// the TLS client when MQTT over TLS is configured.
+Arduino_MQTT_Client mqttClient(CloudTransport::plainClient());
 SharedAttributeRequest attrRequest;
 
 const std::array<IAPI_Implementation *, 2U> apis = {

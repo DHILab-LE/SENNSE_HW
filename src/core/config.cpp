@@ -14,9 +14,10 @@ DeviceConfig deviceConfig;
 const char *SPIFFS_CONFIG_FILE = "/config.json";
 const char *CONFIG_NAMESPACE = "device_config";
 const char *SPIFFS_WIFI_CA_FILE = "/wifi_ca.pem";
+const char *SPIFFS_MQTT_CA_FILE = "/mqtt_ca.pem";
 bool configLoadedFromSPIFFS = false;
 static constexpr const char *CONFIG_SCHEMA_KEY = "cfgSchema";
-static constexpr uint8_t CONFIG_SCHEMA_VERSION = 6U;
+static constexpr uint8_t CONFIG_SCHEMA_VERSION = 7U;
 static bool configNeedsExternalMigrationSave = false;
 
 namespace
@@ -160,6 +161,37 @@ struct DeviceConfigV5
     char wifiEapUsername[65];
 };
 
+// Preferences layout of configuration schema 6 (before MQTT over TLS).
+struct DeviceConfigV6
+{
+    bool onboardingCompleted;
+    char wifiSSID[32];
+    char wifiPassword[64];
+    IPAddress staticIP;
+    char thingsBoardToken[32];
+    char thingsBoardServer[64];
+    uint16_t thingsBoardPort;
+    uint32_t maxMessageSize;
+    bool loraEnabled;
+    char loraDevEUI[17];
+    char loraAppEUI[17];
+    char loraAppKey[33];
+    uint8_t loraAppPort;
+    bool connectionPriority;
+    bool bmeCalibrationMode;
+    bool externalSensorsEnabled;
+    char firmwareTitle[32];
+    char firmwareVersion[16];
+    uint8_t firmwareFailureRetries;
+    uint16_t firmwarePacketSize;
+    uint32_t baseIntervalSeconds;
+    uint16_t dataSendEvery;
+    uint8_t wifiAuthMode;
+    char wifiEapIdentity[65];
+    char wifiEapUsername[65];
+    bool sdLogEnabled;
+};
+
 template <typename OldConfig>
 void copyCommonConfig(const OldConfig &old)
 {
@@ -189,6 +221,8 @@ void copyCommonConfig(const OldConfig &old)
     deviceConfig.wifiEapIdentity[0] = '\0';
     deviceConfig.wifiEapUsername[0] = '\0';
     deviceConfig.sdLogEnabled = DEFAULT_CONFIG.sdLogEnabled;
+    // Layouts before schema 7 only supported plain MQTT.
+    deviceConfig.thingsBoardTls = false;
 }
 
 bool isValidHexField(const char *value, size_t expectedLength)
@@ -237,7 +271,7 @@ const DeviceConfig DEFAULT_CONFIG = {
 
     // Firmware defaults
     "SENNSE", // firmwareTitle
-    "0.0.18", // firmwareVersion
+    "0.0.19", // firmwareVersion
     12,      // firmwareFailureRetries
     4096,    // firmwarePacketSize
 
@@ -250,7 +284,9 @@ const DeviceConfig DEFAULT_CONFIG = {
     "",                 // wifiEapIdentity
     "",                 // wifiEapUsername
 
-    true                // sdLogEnabled
+    true,               // sdLogEnabled
+
+    false               // thingsBoardTls (plain MQTT, port 1884)
 };
 
 // Initialize SPIFFS filesystem
@@ -328,6 +364,8 @@ bool loadConfigFromSPIFFS()
     strlcpy(deviceConfig.thingsBoardServer, doc["thingsBoardServer"] | DEFAULT_CONFIG.thingsBoardServer, sizeof(deviceConfig.thingsBoardServer));
     deviceConfig.thingsBoardPort = doc["thingsBoardPort"] | DEFAULT_CONFIG.thingsBoardPort;
     deviceConfig.maxMessageSize = doc["maxMessageSize"] | DEFAULT_CONFIG.maxMessageSize;
+    // Missing key (configuration files written before schema 7): plain MQTT.
+    deviceConfig.thingsBoardTls = doc["thingsBoardTls"] | false;
 
     // LoRaWAN Configuration
     deviceConfig.loraEnabled = doc["loraEnabled"] | DEFAULT_CONFIG.loraEnabled;
@@ -399,6 +437,7 @@ bool saveConfigToSPIFFS()
     doc["thingsBoardServer"] = deviceConfig.thingsBoardServer;
     doc["thingsBoardPort"] = deviceConfig.thingsBoardPort;
     doc["maxMessageSize"] = deviceConfig.maxMessageSize;
+    doc["thingsBoardTls"] = deviceConfig.thingsBoardTls;
 
     // LoRaWAN Configuration
     doc["loraEnabled"] = deviceConfig.loraEnabled;
@@ -498,6 +537,28 @@ bool loadConfig()
         deviceConfig.externalSensorsEnabled = previous.e0Enabled || previous.e1Enabled;
         SENNSE_DEBUG_PRINTF("[CONFIG] Migrated schema 2 e0Enabled/e1Enabled to externalSensorsEnabled=%s\n",
                             deviceConfig.externalSensorsEnabled ? "true" : "false");
+        saveConfig();
+        return true;
+    }
+
+    if (configSchema == 6U && configSize == sizeof(DeviceConfigV6))
+    {
+        DeviceConfigV6 previous{};
+        const size_t bytesRead = prefs.getBytes("config", &previous, sizeof(previous));
+        prefs.end();
+        if (bytesRead != sizeof(previous))
+        {
+            SENNSE_DEBUG_PRINTLN("[CONFIG][ERROR] Failed to read schema 6 Preferences configuration");
+            deviceConfig = DEFAULT_CONFIG;
+            return false;
+        }
+        copyCommonConfig(previous);
+        deviceConfig.externalSensorsEnabled = previous.externalSensorsEnabled;
+        deviceConfig.wifiAuthMode = previous.wifiAuthMode;
+        strlcpy(deviceConfig.wifiEapIdentity, previous.wifiEapIdentity, sizeof(deviceConfig.wifiEapIdentity));
+        strlcpy(deviceConfig.wifiEapUsername, previous.wifiEapUsername, sizeof(deviceConfig.wifiEapUsername));
+        deviceConfig.sdLogEnabled = previous.sdLogEnabled;
+        SENNSE_DEBUG_PRINTLN("[CONFIG] Migrated schema 6 configuration (MQTT over TLS: off)");
         saveConfig();
         return true;
     }
@@ -668,6 +729,8 @@ void printConfig()
     }
     SENNSE_DEBUG_PRINTF("[CONFIG][INFO] Network addressing: %s\n", deviceConfig.staticIP != IPAddress(0, 0, 0, 0) ? "static" : "DHCP");
     SENNSE_DEBUG_PRINTF("[CONFIG][INFO] ThingsBoard endpoint: %s\n", strlen(deviceConfig.thingsBoardServer) > 0 ? "configured" : "not configured");
+    SENNSE_DEBUG_PRINTF("[CONFIG][INFO] MQTT transport: %s, port %u\n", deviceConfig.thingsBoardTls ? "TLS" : "plain",
+                        static_cast<unsigned>(deviceConfig.thingsBoardPort));
     SENNSE_DEBUG_PRINTF("[CONFIG][INFO] ThingsBoard token: %s\n", strlen(deviceConfig.thingsBoardToken) > 0 ? "[Set]" : "[Not set]");
     SENNSE_DEBUG_PRINTF("[CONFIG][INFO] Max message size: %d\n", deviceConfig.maxMessageSize);
     SENNSE_DEBUG_PRINTF("[CONFIG][INFO] LoRa enabled: %s\n", deviceConfig.loraEnabled ? "Yes" : "No");
@@ -741,19 +804,21 @@ uint8_t wifiAuthModeFromString(const char *value)
     return WIFI_AUTH_MODE_PSK;
 }
 
-// Returns the stored CA certificate, or an empty string when none is
-// installed or the file is not a plausible PEM certificate.
-String loadWifiCaCert()
+namespace
 {
-    if (!SPIFFS.exists(SPIFFS_WIFI_CA_FILE))
+// Returns the PEM file, or an empty string when it is missing or is not a
+// plausible PEM certificate.
+String loadPemFile(const char *path, size_t maxBytes, const char *what)
+{
+    if (!SPIFFS.exists(path))
         return String();
 
-    File file = SPIFFS.open(SPIFFS_WIFI_CA_FILE, "r");
+    File file = SPIFFS.open(path, "r");
     if (!file)
         return String();
-    if (file.size() == 0 || file.size() > WIFI_CA_MAX_BYTES)
+    if (file.size() == 0 || file.size() > maxBytes)
     {
-        SENNSE_DEBUG_PRINTLN("[CONFIG][ERROR] Wi-Fi CA certificate file has an invalid size; ignored");
+        Serial.printf("[CONFIG][ERROR] %s CA certificate file has an invalid size; ignored\n", what);
         file.close();
         return String();
     }
@@ -761,47 +826,66 @@ String loadWifiCaCert()
     file.close();
     if (pem.indexOf("-----BEGIN CERTIFICATE-----") < 0)
     {
-        SENNSE_DEBUG_PRINTLN("[CONFIG][ERROR] Wi-Fi CA certificate is not PEM; ignored");
+        Serial.printf("[CONFIG][ERROR] %s CA certificate is not PEM; ignored\n", what);
         return String();
     }
     return pem;
 }
 
-bool saveWifiCaCert(const String &pem)
+bool savePemFile(const char *path, size_t maxBytes, const char *what, const String &pem)
 {
-    if (pem.length() == 0 || pem.length() > WIFI_CA_MAX_BYTES ||
+    if (pem.length() == 0 || pem.length() > maxBytes ||
         pem.indexOf("-----BEGIN CERTIFICATE-----") < 0 ||
         pem.indexOf("-----END CERTIFICATE-----") < 0)
     {
-        SENNSE_DEBUG_PRINTLN("[CONFIG][ERROR] Rejected Wi-Fi CA certificate (not a PEM certificate or too large)");
+        Serial.printf("[CONFIG][ERROR] Rejected %s CA certificate (not a PEM certificate or too large)\n", what);
         return false;
     }
-    File file = SPIFFS.open(SPIFFS_WIFI_CA_FILE, "w");
+    File file = SPIFFS.open(path, "w");
     if (!file)
     {
-        SENNSE_DEBUG_PRINTLN("[CONFIG][ERROR] Failed to create Wi-Fi CA certificate file");
+        Serial.printf("[CONFIG][ERROR] Failed to create %s CA certificate file\n", what);
         return false;
     }
     const size_t written = file.print(pem);
     file.close();
     if (written != pem.length())
     {
-        SPIFFS.remove(SPIFFS_WIFI_CA_FILE);
-        SENNSE_DEBUG_PRINTLN("[CONFIG][ERROR] Failed to write Wi-Fi CA certificate");
+        SPIFFS.remove(path);
+        Serial.printf("[CONFIG][ERROR] Failed to write %s CA certificate\n", what);
         return false;
     }
-    SENNSE_DEBUG_PRINTLN("[CONFIG][OK] Wi-Fi CA certificate saved");
+    Serial.printf("[CONFIG][OK] %s CA certificate saved\n", what);
     return true;
 }
 
-bool removeWifiCaCert()
+bool removePemFile(const char *path, const char *what)
 {
-    if (!SPIFFS.exists(SPIFFS_WIFI_CA_FILE))
+    if (!SPIFFS.exists(path))
         return true;
-    const bool removed = SPIFFS.remove(SPIFFS_WIFI_CA_FILE);
-    SENNSE_DEBUG_PRINTLN(removed ? "[CONFIG][OK] Wi-Fi CA certificate removed"
-                                 : "[CONFIG][ERROR] Failed to remove Wi-Fi CA certificate");
+    const bool removed = SPIFFS.remove(path);
+    Serial.printf(removed ? "[CONFIG][OK] %s CA certificate removed\n"
+                          : "[CONFIG][ERROR] Failed to remove %s CA certificate\n", what);
     return removed;
+}
+} // namespace
+
+String loadWifiCaCert() { return loadPemFile(SPIFFS_WIFI_CA_FILE, WIFI_CA_MAX_BYTES, "Wi-Fi"); }
+bool saveWifiCaCert(const String &pem) { return savePemFile(SPIFFS_WIFI_CA_FILE, WIFI_CA_MAX_BYTES, "Wi-Fi", pem); }
+bool removeWifiCaCert() { return removePemFile(SPIFFS_WIFI_CA_FILE, "Wi-Fi"); }
+
+String loadMqttCaCert() { return loadPemFile(SPIFFS_MQTT_CA_FILE, MQTT_CA_MAX_BYTES, "MQTT"); }
+bool saveMqttCaCert(const String &pem) { return savePemFile(SPIFFS_MQTT_CA_FILE, MQTT_CA_MAX_BYTES, "MQTT", pem); }
+bool removeMqttCaCert() { return removePemFile(SPIFFS_MQTT_CA_FILE, "MQTT"); }
+
+uint16_t mqttPortForTransport(bool tls, uint16_t currentPort)
+{
+    // Only the well-known ports are switched; a custom port is kept.
+    if (tls && (currentPort == 0U || currentPort == 1883U || currentPort == 1884U))
+        return MQTT_PORT_TLS_DEFAULT;
+    if (!tls && (currentPort == 0U || currentPort == 8883U || currentPort == 8884U))
+        return MQTT_PORT_PLAIN_DEFAULT;
+    return currentPort;
 }
 
 const char *nodeIdentifier()

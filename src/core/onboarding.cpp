@@ -24,6 +24,7 @@
 #include <vector>
 #include <algorithm>
 
+#include "cloud_transport.h"
 #include "config.h"
 #include "onboarding.h"
 #include "led_controller.h"
@@ -385,10 +386,25 @@ void sendConfigPage(const DeviceConfig &c, const std::vector<String> &errors)
             "<input type=\"password\" id=\"tb_token\" name=\"tb_token\" maxlength=\"31\" autocomplete=\"off\" autocapitalize=\"off\" spellcheck=\"false\" placeholder=\""
          << (tokenSaved ? "Saved token kept if empty" : "Device token") << "\">" << SHOW_BUTTON << "</div>"
          << "<div class=\"field-note\">Copy it from the device page of the SENNSE platform.</div>"
-            "<details><summary>Advanced</summary>"
+            "<label class=\"check\"><input type=\"checkbox\" id=\"tb_tls\" name=\"tb_tls\""
+         << (c.thingsBoardTls ? " checked" : "") << "> Encrypted connection (TLS)</label>"
+         << "<div class=\"field-note\">Default port: " << static_cast<unsigned long>(MQTT_PORT_TLS_DEFAULT)
+         << " with TLS, " << static_cast<unsigned long>(MQTT_PORT_PLAIN_DEFAULT)
+         << " without. With TLS the server certificate is verified; enter the server's host name, not its IP address.</div>";
+    const bool mqttCaInstalled = SPIFFS.exists(SPIFFS_MQTT_CA_FILE);
+    page << "<details" << (mqttCaInstalled ? " open" : "") << "><summary>Advanced</summary>"
             "<label for=\"max_message_size\" style=\"margin-top:12px\">Maximum message size <span class=\"opt\">(bytes)</span></label>"
             "<input type=\"number\" id=\"max_message_size\" name=\"max_message_size\" min=\"512\" max=\"8192\" value=\""
-         << static_cast<unsigned long>(c.maxMessageSize) << "\"></details></section>";
+         << static_cast<unsigned long>(c.maxMessageSize) << "\">"
+         << "<label for=\"mqtt_ca_pem\">Server CA certificate <span class=\"opt\">(PEM, optional)</span></label>"
+            "<textarea id=\"mqtt_ca_pem\" name=\"mqtt_ca_pem\" placeholder=\"-----BEGIN CERTIFICATE-----\"></textarea>"
+            "<div class=\"field-note\">"
+         << (mqttCaInstalled ? "Installed, trusted together with the built-in Let's Encrypt roots. Paste a new one to replace it."
+                             : "Only for TLS servers whose certificate is not issued by Let's Encrypt (for example a test server).")
+         << "</div>";
+    if (mqttCaInstalled)
+        page << "<label class=\"check\"><input type=\"checkbox\" name=\"mqtt_ca_remove\"> Remove the installed certificate</label>";
+    page << "</details></section>";
 
     // Transmission
     page << "<section class=\"card\"><h2>Transmission</h2>"
@@ -452,6 +468,9 @@ void sendConfigPage(const DeviceConfig &c, const std::vector<String> &errors)
             "$('ca').classList.toggle('hidden',!e);$('static').classList.toggle('hidden',$('ip_mode').value!='static');"
             "$('lora').classList.toggle('hidden',!$('lora_enabled').checked)}"
             "['wifi_auth_mode','ip_mode','lora_enabled'].forEach(function(i){$(i).addEventListener('change',sync)});"
+            "$('tb_tls').addEventListener('change',function(){var p=$('tb_port'),t=this.checked;"
+            "if(t&&(p.value==''||p.value=='1883'||p.value=='1884'))p.value='8884';"
+            "if(!t&&(p.value==''||p.value=='8883'||p.value=='8884'))p.value='1884'});"
             "var nets=document.querySelectorAll('.net');Array.prototype.forEach.call(nets,function(n){"
             "n.addEventListener('click',function(){Array.prototype.forEach.call(nets,function(o){o.classList.remove('sel')});"
             "n.classList.add('sel');$('wifi_ssid').value=n.getAttribute('data-ssid')})});sync()})();</script>"
@@ -487,6 +506,7 @@ void sendSuccessPage()
     if (c.thingsBoardServer[0])
     {
         summaryRow(page, "Port", String(c.thingsBoardPort).c_str());
+        summaryRow(page, "Connection", c.thingsBoardTls ? "Encrypted (TLS)" : "Not encrypted");
         summaryRow(page, "Device token", c.thingsBoardToken[0] ? "Saved" : "Missing");
     }
     summaryRow(page, "Send every", sendEveryLabel(c.dataSendEvery).c_str());
@@ -578,7 +598,10 @@ void handleSave()
 
     // SENNSE platform
     copyField(c.thingsBoardServer, sizeof(c.thingsBoardServer), argTrimmed("tb_server"));
-    const long port = argTrimmed("tb_port").toInt();
+    c.thingsBoardTls = webServer.hasArg("tb_tls");
+    const String portText = argTrimmed("tb_port");
+    const long port = portText.length() > 0 ? portText.toInt()
+                                            : static_cast<long>(c.thingsBoardTls ? MQTT_PORT_TLS_DEFAULT : MQTT_PORT_PLAIN_DEFAULT);
     const String token = argTrimmed("tb_token");
     if (token.length() > 0)
         copyField(c.thingsBoardToken, sizeof(c.thingsBoardToken), token);
@@ -591,6 +614,13 @@ void handleSave()
         if (c.thingsBoardToken[0] == '\0')
             errors.push_back("SENNSE platform: enter the device token.");
     }
+    String mqttCaPem = webServer.hasArg("mqtt_ca_pem") ? webServer.arg("mqtt_ca_pem") : String();
+    mqttCaPem.trim();
+    const bool mqttCaRemove = webServer.hasArg("mqtt_ca_remove");
+    if (mqttCaPem.length() > 0 &&
+        (mqttCaPem.indexOf("-----BEGIN CERTIFICATE-----") < 0 || mqttCaPem.indexOf("-----END CERTIFICATE-----") < 0 ||
+         mqttCaPem.length() > MQTT_CA_MAX_BYTES))
+        errors.push_back("Server CA certificate: paste a PEM certificate (at most 4 KB).");
     const long messageSize = argTrimmed("max_message_size").toInt();
     if (messageSize >= 512 && messageSize <= 8192)
         c.maxMessageSize = static_cast<uint32_t>(messageSize);
@@ -649,6 +679,12 @@ void handleSave()
         removeWifiCaCert();
     else if (caPem.length() > 0)
         saveWifiCaCert(caPem + "\n");
+    if (mqttCaRemove)
+        removeMqttCaCert();
+    else if (mqttCaPem.length() > 0)
+        saveMqttCaCert(mqttCaPem + "\n");
+    // Settings chosen here replace any transport change requested remotely.
+    CloudTransport::resetRemoteState();
     Serial.printf("[ONBOARDING] Wi-Fi security: %s\n", wifiAuthModeToString(deviceConfig.wifiAuthMode));
 
     if (!saveConfig())

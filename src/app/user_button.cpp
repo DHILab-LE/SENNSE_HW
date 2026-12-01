@@ -216,6 +216,8 @@ void performFactoryReset()
         SPIFFS.remove(SPIFFS_CONFIG_FILE);
     if (SPIFFS.exists(SPIFFS_WIFI_CA_FILE))
         SPIFFS.remove(SPIFFS_WIFI_CA_FILE);
+    if (SPIFFS.exists(SPIFFS_MQTT_CA_FILE))
+        SPIFFS.remove(SPIFFS_MQTT_CA_FILE);
 
     // Erase the whole NVS partition: buffered samples, BSEC states, record sequence.
     // (The configuration namespace was cleared above in case the erase fails.)

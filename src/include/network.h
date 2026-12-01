@@ -30,6 +30,8 @@ bool isSystemTimeSynced();
 void requestTimeSync();
 /** @brief Waits up to maxMs from the request for the answer, only if the time is untrusted or older than 6 h. */
 void completeTimeSync(uint32_t maxMs);
+/** @brief Waits up to maxMs from the request for the first SNTP answer, only while the time is untrusted. Returns isSystemTimeSynced(). */
+bool waitForTimeSync(uint32_t maxMs);
 void setupNetworkConnection();
 bool startEthernetForTransmission(uint32_t timeoutMs);
 /** @brief True when the last startEthernetForTransmission() saw the cable link up (even without an address). */

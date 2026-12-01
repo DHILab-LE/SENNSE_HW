@@ -33,7 +33,7 @@ This README covers building, flashing, configuring and operating the firmware. F
 - Every acquisition is appended to monthly CSV files on the microSD card, with a delivery log. The history can be turned off in the setup portal or with the `sdLogEnabled` shared attribute (since 0.0.18).
 - A persistent transmission queue in NVS holds up to five valid samples (FIFO).
 - Transmission at a configurable multiple of the acquisition interval. Ethernet is always tried first, then Wi-Fi and LoRaWAN in a configurable order.
-- ThingsBoard over MQTT: telemetry, device attributes, shared-attribute configuration and over-the-air (OTA) firmware updates.
+- ThingsBoard over MQTT: telemetry, device attributes, shared-attribute configuration and over-the-air (OTA) firmware updates. Plain MQTT or, since 0.0.19, MQTT over TLS (MQTTS) with verification of the server certificate.
 - LoRaWAN (MCCI LMIC 4.1.1, EU868) OTAA, class A, with a 36-byte binary payload and a matching decoder for the network server.
 - A configuration web portal served by the device's own Wi-Fi access point.
 - Factory reset with the USER button.
@@ -102,7 +102,7 @@ PlatformIO selects the serial port automatically. When more than one port is pre
 
 ## SPIFFS image
 
-The SPIFFS partition holds `/config.json`. The image is built from `data/config.json`:
+The SPIFFS partition holds `/config.json` and, when installed from the portal, the CA certificates `/wifi_ca.pem` (WPA2-Enterprise) and `/mqtt_ca.pem` (custom CA for MQTT over TLS). The image is built from `data/config.json`:
 
 ```shell
 pio run -e esp32_wroom -t buildfs     # build the image only
@@ -130,7 +130,7 @@ At every wake-up the console prints the wake cause, the node identifier and the 
 ```text
 [BOOT] Wake cause: POWER_ON_OR_RESET
 ========================================
-SENNSE CNR | SENNSE-3734 | Firmware 0.0.18
+SENNSE CNR | SENNSE-3734 | Firmware 0.0.19
 ========================================
 [BOOT] Configuration: OK
 ```
@@ -178,11 +178,25 @@ The portal calls the data platform *SENNSE platform*; it is a ThingsBoard server
 | Portal field | Default | Notes |
 |---|---|---|
 | Server | empty | Host name or IP address, up to 63 characters |
-| Port | 1884 | MQTT port of the server (plain MQTT, without TLS), 1 to 65535 |
+| Port | 1884 | MQTT port of the server, 1 to 65535. Ticking *Encrypted connection* changes 1883/1884 to 8884 (and back); an empty field means 1884 or 8884. |
 | Device token | empty | Access token of the device on the platform, up to 31 characters. Never shown again: empty keeps the stored token. |
+| Encrypted connection (TLS) | off | MQTT over TLS (since 0.0.19). Off keeps plain MQTT, as on the nodes installed before 0.0.19. |
 | Maximum message size (Advanced) | 1024 | MQTT buffer size, 512 to 8192 bytes |
+| Server CA certificate (Advanced) | none | PEM, up to 4 KB, optional: a CA trusted in addition to the built-in ones, for a TLS server whose certificate is not issued by Let's Encrypt (for example a development server). A tick box removes an installed certificate. |
 
 The device sends telemetry to the device identified by the token. During each session it also reads its configuration from ThingsBoard shared attributes and checks for an OTA firmware assignment (see [TECHNICAL_REFERENCE.md](TECHNICAL_REFERENCE.md)).
+
+**MQTT over TLS.** With TLS the node always verifies the server certificate; there is no "insecure" mode. It trusts the Let's Encrypt roots built into the firmware (ISRG Root X1 and X2) and, if installed, the custom CA. Enter the server's **host name**, not its IP address: the name is checked against the certificate, and the TLS library of the firmware (mbedTLS 2.28) matches only DNS names. Production uses port 8884 on the host, forwarded to ThingsBoard's 8883. The server's certificate dates are checked once the clock is synchronized by NTP; before that (first session after a power-up, NTP unreachable) only the chain and the name are checked. A TLS session needs about 40-50 KB of free heap while it is open and adds a TLS handshake (a few hundred milliseconds to about 2 s) to every transmission. Errors are printed with a `[MQTT]` prefix; a rejected certificate is explained once per boot (chain presented by the server and the reason it is rejected).
+
+### Moving installed nodes to MQTT over TLS
+
+Nodes installed before 0.0.19 use plain MQTT. They switch to TLS in three steps, without visiting them:
+
+1. **Server.** Enable MQTT over TLS on ThingsBoard (port 8883, forwarded from 8884 on the host) with a certificate for a DNS name (for example a Let's Encrypt certificate for `mqtt.<domain>`). Keep the plain MQTT port open.
+2. **Firmware.** Upload 0.0.19 (or later) as an OTA package and assign it to the devices. The configuration is migrated with TLS **off**, so the nodes keep sending over plain MQTT. Check `firmwareVersion` and `mqttTls = false` in the client attributes.
+3. **Switch.** On each device set the shared attributes `mqttServer` = the DNS name of step 1 and `mqttTls` = `true` (`mqttPort` is optional: switching TLS on changes port 1883/1884 to 8884). The node reads them in its next session and uses them from the following one. The change is a **trial**: if the node cannot connect with the new settings 3 times (a closed port fails 3 times within one session, a rejected certificate once per session), it restores the previous settings, connects again with them and reports the reason in the client attribute `mqttTransportStatus` (for example `reverted: server certificate rejected`). A successful connection confirms the change (`ok tls:8884`). A request that failed is not retried until its value changes.
+
+Close the plain MQTT port only when every node reports `mqttTls = true` and `mqttTransportStatus` = `ok tls:...`. A node on the bench can instead be switched from the portal (factory reset), or with `tools/provision_node.py --tls [--mqtt-ca ca.pem]` over USB.
 
 ### LoRaWAN
 
@@ -223,7 +237,8 @@ These values apply when nothing is stored and are identical to `data/config.json
 | `staticIP` | `0.0.0.0` (DHCP) | `bmeCalibrationMode` | `true` |
 | `thingsBoardToken` | empty | `externalSensorsEnabled` | `false` |
 | `thingsBoardServer` | empty | `firmwareTitle` | `SENNSE` (fixed by the firmware) |
-| `thingsBoardPort` | `1884` | `firmwareVersion` | `0.0.2` (fixed by the firmware) |
+| `thingsBoardPort` | `1884` | `firmwareVersion` | `0.0.19` (fixed by the firmware) |
+| `thingsBoardTls` | `false` (plain MQTT) | | |
 | `maxMessageSize` | `1024` | `firmwareFailureRetries` | `12` |
 | `loraEnabled` | `false` | `firmwarePacketSize` | `4096` |
 | `loraDevEUI` | empty | `baseIntervalSeconds` | `300` (fixed) |
@@ -264,7 +279,7 @@ These signals take priority over the colours above (since 0.0.9):
 |---|---|---|---|
 | **Factory reset** | Hold the USER button until the LED, white while the button is held, flashes red three times (about 5 seconds; from deep sleep, the count starts when the node wakes up, so hold it a moment longer). | Configuration (NVS and `/config.json`), BSEC2 calibration states, the transmission queue, the record counter and the time reference. The whole NVS partition is erased. | microSD contents, firmware |
 | **SPIFFS re-upload** | `pio run -e esp32_wroom -t uploadfs` | `/config.json`, replaced by `data/config.json` | All NVS data (queue, BSEC2 states, counter, backup configuration) |
-| **ThingsBoard shared attributes** | Set the attributes on the device in ThingsBoard | Nothing. Only the listed parameters change. | Everything else |
+| **ThingsBoard shared attributes** | Set the attributes on the device in ThingsBoard | Nothing. Only the listed parameters change (the MQTT transport `mqttTls`, `mqttPort`, `mqttServer` only as a trial that is rolled back if it fails). | Everything else |
 
 After a factory reset or a template upload, the device opens the configuration portal at the next start.
 

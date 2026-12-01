@@ -7,6 +7,7 @@
 #include "logging.h"
 #include "config.h"
 #include "thingsboard_client.h"
+#include "cloud_transport.h"
 #include <time.h>
 #include <esp_sleep.h>
 #include <esp_sntp.h>
@@ -348,6 +349,15 @@ void completeTimeSync(uint32_t maxMs)
     sntpRequestMs = 0;
 }
 
+bool waitForTimeSync(uint32_t maxMs)
+{
+    if (systemTimeSynced || sntpRequestMs == 0)
+        return systemTimeSynced;
+    while (!sntpAnswered && static_cast<uint32_t>(millis() - sntpRequestMs) < maxMs)
+        delay(20);
+    return systemTimeSynced;
+}
+
 void WiFiEvent(WiFiEvent_t event)
 {
     switch (event)
@@ -462,6 +472,7 @@ void stopEthernetAfterTransmission()
 {
     if (tb && tb->connected())
         tb->disconnect();
+    CloudTransport::noteSessionEnd();
     eth_connected = false;
     pinMode(PIN_EN_LAN, OUTPUT);
     digitalWrite(PIN_EN_LAN, LOW);
@@ -501,7 +512,7 @@ bool connectToThingsBoard()
     {
         SENNSE_DEBUG_PRINTLN("[NETWORK] Connecting to ThingsBoard");
 
-        if (!tb->connect(deviceConfig.thingsBoardServer, deviceConfig.thingsBoardToken, deviceConfig.thingsBoardPort))
+        if (!CloudTransport::connect())
         {
             Serial.println("[NETWORK] Cloud connection: FAILED");
             return false;
@@ -581,7 +592,7 @@ WiFiConnectResult connectWiFiForTransmission()
         for (int attempt = 1; attempt <= 3; attempt++)
         {
             SENNSE_DEBUG_PRINTF("ThingsBoard connection attempt %d/3...\n", attempt);
-            if (tb->connect(deviceConfig.thingsBoardServer, deviceConfig.thingsBoardToken, deviceConfig.thingsBoardPort))
+            if (CloudTransport::connect())
             {
                 SENNSE_DEBUG_PRINTLN("Connected to ThingsBoard!");
                 tb->loop();
@@ -589,6 +600,9 @@ WiFiConnectResult connectWiFiForTransmission()
                 return WiFiConnectResult::Ready;
             }
             SENNSE_DEBUG_PRINTF("ThingsBoard connection attempt %d failed\n", attempt);
+            // A rejected certificate stays rejected: do not spend two more handshakes.
+            if (!CloudTransport::lastFailureRetryable())
+                break;
             if (attempt < 3)
                 delay(2000);
         }
@@ -622,6 +636,7 @@ void disconnectWiFiForPowerSaving()
         tb->disconnect();
         delay(20);
     }
+    CloudTransport::noteSessionEnd();
     if (WiFi.isConnected())
     {
         SENNSE_DEBUG_PRINTLN("Disconnecting WiFi...");

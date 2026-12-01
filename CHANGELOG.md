@@ -6,6 +6,14 @@ Source history in git: the initial commit is 0.0.2 with WPA2-Enterprise support.
 
 Builds that were never releases: `0.0.9-wrap` (clock test), `phase-0.0.14` and `phase-0.0.15` (phase timing measurements), `m-0.0.18` (one-off migration of the four installed nodes to the production server; not kept, because it contained device tokens).
 
+## 0.0.19 (unreleased, branch `feat/mqtts`)
+
+- MQTT over TLS to the SENNSE platform: new configuration field `thingsBoardTls` (default off), NVS schema 7 with migration from schema 6, portal checkbox "Encrypted connection (TLS)".
+- `cloud_transport.cpp` binds the MQTT client to a plain or TLS socket at every connection; server certificate always verified against the built-in root CAs (ISRG Root X1 and X2) plus an optional custom CA; certificate dates checked by the firmware when the clock is reliable.
+- Remote transport change through the shared attributes `mqttTls`, `mqttPort`, `mqttServer`, applied as a trial with automatic rollback after three failed attempts; state reported in `mqttTransportStatus`.
+- Loop task stack raised to 16 KB for the TLS handshake. Image 1,390,848 bytes.
+- Not yet tested on a board. The production server does not offer MQTT over TLS yet.
+
 ## 0.0.18 (2026-12-01)
 
 - New setting `sdLogEnabled` (NVS schema 6, migration from schema 5): the local history on the microSD card can be switched off from the portal ("Local history on the microSD card") or with the shared attribute of the same name. When off, the card is never powered.

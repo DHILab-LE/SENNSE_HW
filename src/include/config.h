@@ -62,7 +62,18 @@ struct DeviceConfig
     // Local history on the microSD card (schema 6). When false the card is
     // never powered and nothing is logged.
     bool sdLogEnabled;
+
+    // MQTT over TLS to the platform (schema 7). false = plain MQTT (default,
+    // compatible with the nodes installed before 0.0.19).
+    bool thingsBoardTls;
 };
+
+// Default MQTT ports: plain MQTT (port of the existing installations) and MQTT
+// over TLS (production: host 8884 -> ThingsBoard 8883).
+constexpr uint16_t MQTT_PORT_PLAIN_DEFAULT = 1884U;
+constexpr uint16_t MQTT_PORT_TLS_DEFAULT = 8884U;
+/** @brief Default port for the given transport, keeping a non-standard port unchanged. */
+uint16_t mqttPortForTransport(bool tls, uint16_t currentPort);
 
 // Optional CA certificate (PEM) used to validate the RADIUS server in
 // WPA2-Enterprise mode. Stored as a separate SPIFFS file.
@@ -75,6 +86,14 @@ uint8_t wifiAuthModeFromString(const char *value);
 String loadWifiCaCert();
 bool saveWifiCaCert(const String &pem);
 bool removeWifiCaCert();
+
+// Optional custom CA certificate(s) (PEM) for MQTT over TLS, trusted in
+// addition to the built-in Let's Encrypt roots (e.g. a development CA).
+extern const char *SPIFFS_MQTT_CA_FILE;
+static constexpr size_t MQTT_CA_MAX_BYTES = 4096;
+String loadMqttCaCert();
+bool saveMqttCaCert(const String &pem);
+bool removeMqttCaCert();
 
 // Global configuration instance
 extern DeviceConfig deviceConfig;

@@ -9,6 +9,12 @@
 #include <Arduino.h>
 #include "application.h"
 
+// The MQTT-over-TLS handshake (mbedTLS) runs in the loop task at the end of a
+// deep call chain (application -> transmission -> network -> MQTT client ->
+// TLS client). The default 8 KB leaves too little margin; the stack comes from
+// the heap, so this costs 8 KB of heap permanently.
+SET_LOOP_TASK_STACK_SIZE(16 * 1024);
+
 void setup()
 {
     Application::setup();
