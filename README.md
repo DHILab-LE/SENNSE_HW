@@ -1,8 +1,17 @@
 # SENNSE firmware
 
-SENNSE is a battery-capable environmental monitoring node built on an ESP32-WROOM-32E mainboard. It wakes from deep sleep at a fixed interval, measures temperature, relative humidity, pressure, CO2-equivalent and illuminance, records every measurement on a microSD card and delivers the data to a ThingsBoard server over Ethernet or Wi-Fi, or through a LoRaWAN network.
+SENNSE is CNR-ISPC's open hardware and software platform for monitoring the microclimate of museums, libraries, hypogea and historic buildings, in support of preventive conservation. Sensor nodes installed on site measure temperature, humidity, light and air quality; the SENNSE platform keeps the history, flags out-of-range values with per-sensor thresholds and alarms, and offers web dashboards and open REST and MQTT APIs. Continuous monitoring complements surveys and diagnostic campaigns; it does not replace them.
 
-The printed circuit boards of the second generation of SENNSE were designed in collaboration with HWA SRL.
+SENNSE is developed by the Digital Heritage Innovation Lab (DHILab) of the Institute of Heritage Science of the Italian National Research Council (CNR-ISPC), Lecce, Italy. It is a service of the Italian E-RIHS DIGILAB node.
+
+**This repository contains the firmware of the second-generation SENNSE nodes.** The printed circuit boards of the second generation were designed in collaboration with HWA SRL.
+
+- SENNSE portal: https://sennse.ispc.cnr.it
+- E-RIHS catalogue: https://catalogue.e-rihs.eu/service/147/sennse
+- Platform: Bucciero et al., "IoT-Based Platform for Wireless Microclimate Monitoring in Cultural Heritage", *Heritage* 9(2), 57, 2026, https://doi.org/10.3390/heritage9020057
+- Hardware: "SENNSE IoT Platform for Real-Time Monitoring: Network Design and Hardware Implementation", SpliTech 2025, https://doi.org/10.23919/SpliTech65624.2025.11091689
+
+The SENNSE node is a battery-capable environmental monitoring node built on an ESP32-WROOM-32E mainboard. It wakes from deep sleep at a fixed interval, measures temperature, relative humidity, pressure, CO2-equivalent and illuminance, records every measurement on a microSD card and delivers the data to a ThingsBoard server over Ethernet or Wi-Fi, or through a LoRaWAN network.
 
 This README covers building, flashing, configuring and operating the firmware. For the firmware's internals (architecture, driver APIs, data formats, configuration details and known limitations), see [TECHNICAL_REFERENCE.md](TECHNICAL_REFERENCE.md). For the reproducible build environment, see [docs/build/](docs/build/BUILD.md).
 
@@ -299,3 +308,11 @@ You can also upload a `config.json` that already contains a complete configurati
 - [docs/build/dependency-manifest.json](docs/build/dependency-manifest.json): dependency versions, commits, hashes and license evidence.
 
 The license of the SENNSE source code has not been defined yet. Third-party license texts are in `LICENSES/`. The license review of the distribution is not complete.
+
+## Contact
+
+Alberto Bucciero, CNR-ISPC: alberto.bucciero@cnr.it
+
+## Funding
+
+Built within the H2IOSC project – Humanities and Cultural Heritage Italian Open Science Cloud, funded by the European Union – NextGenerationEU, NRRP Mission 4 Component 2 Investment 3.1, project code IR0000029, CUP B63C22000730005.
