@@ -6,6 +6,14 @@ Source history in git: the initial commit is 0.0.2 with WPA2-Enterprise support.
 
 Builds that were never releases: `0.0.9-wrap` (clock test), `phase-0.0.14` and `phase-0.0.15` (phase timing measurements), `m-0.0.18` (one-off migration of the four installed nodes to the production server; not kept, because it contained device tokens).
 
+## Unreleased
+
+- LoRaWAN: the node transmits with LoRa modulation only. The FSK data rate (DR7) is removed from every channel after the join, after each downlink and before each uplink, so a network server cannot move the node to FSK, where LMIC never completed the TX/RX cycle.
+- LoRaWAN: an uplink is attempted only when LMIC has nothing of its own pending (join, TX/RX, queued data or MAC answers), instead of failing with `TX_BUSY`.
+- LoRaWAN: after a fresh join the MAC answers to the network (one uplink each, held by the 1% duty cycle) get up to 40 s on top of the attempt window, so the node no longer falls back to Wi-Fi; TX completion timeout 12 s to 15 s.
+- LoRaWAN: the `TX complete` console line shows data rate, frequency and uplink counter, and marks MAC-only uplinks.
+- Tested on one node with a RAK7268V2 gateway (built-in network server): join, uplinks at DR5, session resumed after deep sleep, backlog sent over LoRaWAN.
+
 ## 0.0.18 (2026-12-01)
 
 - New setting `sdLogEnabled` (NVS schema 6, migration from schema 5): the local history on the microSD card can be switched off from the portal ("Local history on the microSD card") or with the shared attribute of the same name. When off, the card is never powered.
