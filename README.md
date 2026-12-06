@@ -15,7 +15,7 @@ The SENNSE node is a battery-capable environmental monitoring node built on an E
 
 This README covers building, flashing, configuring and operating the firmware. For the firmware's internals (architecture, driver APIs, data formats, configuration details and known limitations), see [TECHNICAL_REFERENCE.md](TECHNICAL_REFERENCE.md). For the reproducible build environment, see [docs/build/](docs/build/BUILD.md).
 
-> **Validation status.** The operating procedures in this README describe the behavior implemented in the source code. Release 0.0.18 runs on the installed nodes; functions not yet tested on a board are marked in [CHANGELOG.md](CHANGELOG.md). The build verification in [docs/build/BUILD-VERIFICATION.md](docs/build/BUILD-VERIFICATION.md) refers to release 0.0.2.
+> **Validation status.** The operating procedures in this README describe the behavior implemented in the source code. Release 0.0.18 runs on the installed nodes; functions not yet tested on a board are marked in [CHANGELOG.md](CHANGELOG.md). The build verification in [docs/build/BUILD-VERIFICATION.md](docs/build/BUILD-VERIFICATION.md) is complete for release 0.0.2; 0.1.0 has a reduced build check, described there.
 
 ## Features
 
