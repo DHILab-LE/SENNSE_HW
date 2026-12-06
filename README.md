@@ -15,7 +15,7 @@ The SENNSE node is a battery-capable environmental monitoring node built on an E
 
 This README covers building, flashing, configuring and operating the firmware. For the firmware's internals (architecture, driver APIs, data formats, configuration details and known limitations), see [TECHNICAL_REFERENCE.md](TECHNICAL_REFERENCE.md). For the reproducible build environment, see [docs/build/](docs/build/BUILD.md).
 
-> **Validation status.** The operating procedures in this README describe the behavior implemented in the source code. Release 0.0.18 runs on the installed nodes; functions not yet tested on a board are marked in [CHANGELOG.md](CHANGELOG.md). The build verification in [docs/build/BUILD-VERIFICATION.md](docs/build/BUILD-VERIFICATION.md) is complete for release 0.0.2; 0.1.0 has a reduced build check, described there.
+> **Validation status.** The operating procedures in this README describe the behavior implemented in the source code. Release 0.0.18 runs on the installed nodes. The source code in `main` is 0.1.0 (telemetry record version 2), which is in test and not yet released: it was run on one node, and its delivery to ThingsBoard through a LoRaWAN network server has not been checked yet. Functions not yet tested on a board are marked in [CHANGELOG.md](CHANGELOG.md). The build verification in [docs/build/BUILD-VERIFICATION.md](docs/build/BUILD-VERIFICATION.md) is complete for release 0.0.2; 0.1.0 has a reduced build check, described there.
 
 ## Features
 
@@ -39,18 +39,20 @@ This README covers building, flashing, configuring and operating the firmware. F
 **Software functions**
 
 - One acquisition per wake-up, followed by deep sleep. Every peripheral is powered only while it is in use.
-- Every acquisition is appended to monthly CSV files on the microSD card, with a delivery log. The history can be turned off in the setup portal or with the `sdLogEnabled` shared attribute (since 0.0.18).
-- Battery presence detection: without a cell, `batteryPresent` is false and the battery voltage, charge and rate are sent as 0 (since 0.0.17).
-- A persistent transmission queue in NVS holds up to five valid samples (FIFO).
+- Every acquisition is appended to monthly CSV files on the microSD card (`records2_YYYY-MM.csv` since 0.1.0, with provenance and per-sensor columns), with a delivery log. The history can be turned off in the setup portal or with the `sdLogEnabled` shared attribute (since 0.0.18).
+- Battery presence detection (since 0.0.17): without a cell, `batteryPresent` is false. Since 0.1.0 the battery voltage, charge and rate are then omitted; 0.0.17 and 0.0.18 send them as 0.
+- Telemetry record version 2 (since 0.1.0): each record carries a sequence number, the source of its timestamp (`ntp`, `network` or `none`), a validity mask, the BSEC2 accuracy and stabilization of the CO2-equivalent, the sensors averaged and a configuration hash. A value that was not measured validly is omitted, never sent as 0. Specification: `docs/specs/telemetry-record-v2.md` in the SENNSE_2.0 repository.
+- Provenance attributes (since 0.1.0): `sensorModules` (the modules detected on each port, with the BME688 unique ID), `cfgCrc32`, `seqEpoch` and `bsecVersion`. The BSEC2 calibration state is bound to the BME688 that produced it, so a replaced sensor starts from a fresh state.
+- A persistent transmission queue in NVS holds up to five samples (FIFO). Since 0.1.0 samples without a valid environmental reading are queued and sent too, with their battery and microSD values.
 - Transmission at a configurable multiple of the acquisition interval. Ethernet is always tried first, then Wi-Fi and LoRaWAN in a configurable order.
 - ThingsBoard over MQTT: telemetry, device attributes, shared-attribute configuration and over-the-air (OTA) firmware updates.
-- LoRaWAN (MCCI LMIC 4.1.1, EU868) OTAA, class A, with a 36-byte binary payload and a matching decoder for the network server.
+- LoRaWAN (MCCI LMIC 4.1.1, EU868) OTAA, class A, LoRa modulation only, with a binary payload and a matching decoder for the network server: 45 bytes since 0.1.0 (36 bytes before, and as a fallback when 45 bytes do not fit). A node without NTP sets its clock from the network (`DeviceTimeReq`, since 0.1.0).
 - A configuration web portal served by the device's own Wi-Fi access point.
 - Factory reset with the USER button.
 
 ## Prerequisites
 
-- A computer running Windows. Windows is the only host platform on which the build has been verified.
+- A computer running Windows or macOS. The full build verification was done on Windows (0.0.2); 0.1.0 was built on macOS with a reduced check ([BUILD-VERIFICATION.md](docs/build/BUILD-VERIFICATION.md)). Linux has not been validated.
 - [Visual Studio Code](https://code.visualstudio.com/) with the **PlatformIO IDE** extension, or the PlatformIO Core command line as described in [docs/build/BUILD.md](docs/build/BUILD.md).
 - Git on `PATH`: three dependencies are fetched from Git repositories.
 - Internet access for the first build, which downloads the frozen toolchain, framework and libraries.
@@ -94,7 +96,7 @@ To reproduce the exact verified environment (Python 3.11.7, PlatformIO Core 6.2.
 pio run -e esp32_wroom
 ```
 
-The output is in `.pio/build/esp32_wroom/`. The 0.0.18 image is 1,346,944 bytes (68.5 % of a 1920 KB OTA slot).
+The output is in `.pio/build/esp32_wroom/`. The 0.1.0 image is 1,356,272 bytes (69.0 % of a 1920 KB OTA slot).
 
 ## Flashing the firmware
 
@@ -140,7 +142,7 @@ At every wake-up the console prints the wake cause, the node identifier and the 
 ```text
 [BOOT] Wake cause: POWER_ON_OR_RESET
 ========================================
-SENNSE CNR | SENNSE-3734 | Firmware 0.0.18
+SENNSE CNR | SENNSE-3734 | Firmware 0.1.0
 ========================================
 [BOOT] Configuration: OK
 ```
@@ -190,7 +192,7 @@ The portal calls the data platform *SENNSE platform*; it is a ThingsBoard server
 | Server | empty | Host name or IP address, up to 63 characters |
 | Port | 1884 | MQTT port of the server (plain MQTT, without TLS), 1 to 65535 |
 | Device token | empty | Access token of the device on the platform, up to 31 characters. Never shown again: empty keeps the stored token. |
-| Maximum message size (Advanced) | 1024 | MQTT buffer size, 512 to 8192 bytes |
+| Maximum message size (Advanced) | 1024 | MQTT buffer size, 512 to 8192 bytes. Since 0.1.0 the firmware uses at least 1536 bytes, whatever the setting. |
 
 The device sends telemetry to the device identified by the token. During each session it also reads its configuration from ThingsBoard shared attributes and checks for an OTA firmware assignment (see [TECHNICAL_REFERENCE.md](TECHNICAL_REFERENCE.md)).
 
@@ -205,6 +207,10 @@ The device sends telemetry to the device identified by the token. During each se
 | Port | 2 | Uplink FPort, 1 to 223 |
 
 Register the device on the network server as LoRaWAN EU868, OTAA, class A. Then install the decoder [tools/lorawan/sennse_codec.js](tools/lorawan/sennse_codec.js) in the device profile (ChirpStack: *Device profile > Codec > JavaScript functions*). The decoder produces the same keys and values as the ThingsBoard telemetry.
+
+> **Decoder version.** 0.1.0 nodes send payload version 2, which only decoder 2.0.0 reads. Install decoder 2.0.0 on the network server **before** the first 0.1.0 node joins it; it also reads the version 1 payload of earlier nodes, so one decoder serves both.
+>
+> A 0.1.0 node that has no NTP time asks the network for the time with `DeviceTimeReq` (after the join, then once a day). ChirpStack answers it; in the test, the built-in network server of a RAK7268V2 gateway answered it too.
 
 ### Device behavior and timing
 
@@ -230,14 +236,15 @@ These values apply when nothing is stored and are identical to `data/config.json
 | `wifiPassword` | empty | `connectionPriority` | `true` (ETH → Wi-Fi → LoRa) |
 | `wifiAuthMode` | `psk` | `wifiEapUsername` | empty |
 | `wifiEapIdentity` | empty | `sdLogEnabled` | `true` (microSD history on) |
-| `staticIP` | `0.0.0.0` (DHCP) | `bmeCalibrationMode` | `true` |
+| `staticIP` | `0.0.0.0` (DHCP) | `bmeCalibrationMode` | `true` (no effect) |
 | `thingsBoardToken` | empty | `externalSensorsEnabled` | `false` |
 | `thingsBoardServer` | empty | `firmwareTitle` | `SENNSE` (fixed by the firmware) |
-| `thingsBoardPort` | `1884` | `firmwareVersion` | `0.0.18` (fixed by the firmware) |
+| `thingsBoardPort` | `1884` | `firmwareVersion` | `0.1.0` (fixed by the firmware) |
 | `maxMessageSize` | `1024` | `firmwareFailureRetries` | `12` |
 | `loraEnabled` | `false` | `firmwarePacketSize` | `4096` |
 | `loraDevEUI` | empty | `baseIntervalSeconds` | `300` (fixed) |
 | `loraAppEUI` | empty | `dataSendEvery` | `2` |
+| | | `sendChannelValues` | `false` (shared attribute only, since 0.1.0: per-sensor values in the telemetry over Wi-Fi and Ethernet) |
 
 ## Serial monitor
 
@@ -272,7 +279,7 @@ These signals take priority over the colours above (since 0.0.9):
 
 | Procedure | How | What is erased | What is kept |
 |---|---|---|---|
-| **Factory reset** | Hold the USER button until the LED, white while the button is held, flashes red three times (about 5 seconds; from deep sleep, the count starts when the node wakes up, so hold it a moment longer). | Configuration (NVS and `/config.json`), BSEC2 calibration states, the transmission queue, the record counter and the time reference. The whole NVS partition is erased. | microSD contents, firmware |
+| **Factory reset** | Hold the USER button until the LED, white while the button is held, flashes red three times (about 5 seconds; from deep sleep, the count starts when the node wakes up, so hold it a moment longer). | Configuration (NVS and `/config.json`), BSEC2 calibration states, the transmission queue, the record counter and the time reference. The whole NVS partition is erased; since 0.1.0 a new `seqEpoch` marks the restarted record counter. | microSD contents, firmware |
 | **SPIFFS re-upload** | `pio run -e esp32_wroom -t uploadfs` | `/config.json`, replaced by `data/config.json` | All NVS data (queue, BSEC2 states, counter, backup configuration) |
 | **ThingsBoard shared attributes** | Set the attributes on the device in ThingsBoard | Nothing. Only the listed parameters change. | Everything else |
 
