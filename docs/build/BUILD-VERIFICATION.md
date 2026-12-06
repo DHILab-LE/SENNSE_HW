@@ -1,6 +1,36 @@
-# SENNSE 0.0.2 build verification
+# SENNSE build verification
 
-This document summarizes how the SENNSE 0.0.2 firmware build was verified before distribution and what the verification does not cover. The procedure for reproducing the environment is in [BUILD.md](BUILD.md); the detailed records are in [dependency-manifest.json](dependency-manifest.json).
+This document summarizes how the SENNSE firmware builds were verified and what the verification does not cover. The full verification was done for 0.0.2, before distribution; 0.1.0 was checked with a reduced procedure (next section). The procedure for reproducing the environment is in [BUILD.md](BUILD.md); the detailed records are in [dependency-manifest.json](dependency-manifest.json).
+
+## 0.1.0 build check (6 December 2026)
+
+| Item | Value |
+|---|---|
+| Firmware | SENNSE 0.1.0 (record v2, merged into `main`, not released) |
+| PlatformIO environment | `esp32_wroom` |
+| Host | macOS arm64 (Darwin 24.6.0), Python 3.11.7, PlatformIO Core 6.2.0 |
+
+What was done:
+
+1. **Build from the repository.** `pio run -e esp32_wroom` after `-t clean`. The platform and tool packages were those already installed in the PlatformIO core, at the versions frozen in `platformio.ini`, the same listed in the 0.0.2 package table below; they were **not** downloaded again into an empty core and **not** compared with independent archives.
+2. **Committed files only.** A second build from a `git archive` copy of `main`, with libraries freshly downloaded into the copy, gave the same RAM and flash usage, the same dependency graph and no warnings. Its `firmware.bin` differs, as expected (next sections).
+3. **Compiler warnings.** None.
+4. **Firmware identity.** `SENNSE`, `0.1.0`.
+5. **Linked archive members.** Taken from the linker map. Compared with 0.0.2: the ESP32Ping library is no longer linked (the code stopped using it; it is still in the dependency graph), and some C and C++ runtime members were added.
+6. **SPIFFS image.** Generated with `buildfs`; `data/config.json` is the committed template. The image is 131,072 bytes because the SPIFFS partition is 128 KB since 0.0.3 (`partitions_sennse.csv`).
+
+| Output | Result |
+|---|---|
+| RAM (static) | 65,848 bytes |
+| Flash (application) | 1,348,429 bytes |
+| `firmware.bin` size | 1,356,272 bytes |
+| `spiffs.bin` size | 131,072 bytes |
+
+Hashes and the source file list are in `dependency-manifest.json`, which now describes this build; `platformio.ini` and `partitions_sennse.csv` are listed among the source inputs. The firmware was also flashed on one node and run for several cycles, outside this build check (see CHANGELOG.md).
+
+## 0.0.2 verification (November 2026)
+
+The rest of this document records the 0.0.2 verification. Its reference results were replaced in the manifest by those of 0.1.0.
 
 ## Scope
 
@@ -58,7 +88,7 @@ A build made in another directory or on another computer should therefore be com
 
 ## Not covered
 
-- **Other host platforms.** Only Windows AMD64 was verified. Linux and macOS were not validated.
+- **Other host platforms.** The full verification was done only on Windows AMD64. 0.1.0 was built on macOS arm64 with the reduced check above. Linux was not validated.
 - **Offline builds.** Building requires network access to the PlatformIO registry, GitHub and PyPI. The availability of these sources in the future cannot be guaranteed by this verification.
 - **Hardware.** The verification is limited to building. No board was flashed as part of it, and it does not include any runtime, sensor, radio, network or OTA testing.
 - **License compliance.** License texts and evidence were collected, but compliance of the distribution has not been verified. The applicable Bosch BSEC2 terms, the complete collection of SDK notices, and the obligations arising from LGPL and EPL components remain open.
