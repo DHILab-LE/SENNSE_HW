@@ -2,6 +2,9 @@
 #define NETWORK_H
 
 #include <Arduino.h>
+#include <time.h>
+
+#include "Data.h"
 
 enum ConnectionType
 {
@@ -30,6 +33,18 @@ bool isSystemTimeSynced();
 void requestTimeSync();
 /** @brief Waits up to maxMs from the request for the answer, only if the time is untrusted or older than 6 h. */
 void completeTimeSync(uint32_t maxMs);
+
+/** @brief TimeSource of the system clock: none, NTP or LoRaWAN network time. */
+uint8_t systemTimeSource();
+
+/** @brief Sets the system clock from a LoRaWAN DeviceTimeAns (UTC). */
+void setSystemTimeFromNetwork(time_t utcSeconds, uint32_t microseconds);
+
+/**
+ * @brief True when the LoRaWAN network time should be requested: no NTP
+ *        clock in this power-up chain, or network time older than a day.
+ */
+bool networkTimeWanted();
 void setupNetworkConnection();
 bool startEthernetForTransmission(uint32_t timeoutMs);
 /** @brief True when the last startEthernetForTransmission() saw the cable link up (even without an address). */

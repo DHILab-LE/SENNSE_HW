@@ -25,9 +25,15 @@ namespace DataBufferRecord
  * Older JSON records are converted when read: schema 2 brightness is
  * recomputed from the per-channel values and its microSD statistics are
  * marked invalid; schemas 2 and 3 have sequence 0 (unknown).
+ * Schema 6 (record v2, 06/12/2026) appends to the schema 5 binary record the
+ * BSEC2 CO2-equivalent accuracy and stabilization of each channel, the time
+ * source and the configuration hash. Schema 5 records are still read: time
+ * source NTP when their timestamp is valid, otherwise none; accuracy 0,
+ * not stabilized; configuration hash 0 (unknown).
  */
-constexpr uint8_t SCHEMA_VERSION = 5U;
-constexpr uint8_t BINARY_SCHEMA_VERSION = 5U;
+constexpr uint8_t SCHEMA_VERSION = 6U;
+constexpr uint8_t BINARY_SCHEMA_VERSION = 6U;
+constexpr uint8_t BINARY_SCHEMA_VERSION_V5 = 5U;
 constexpr uint8_t JSON_SCHEMA_VERSION = 4U; // newest JSON record schema (legacy)
 constexpr uint8_t OLDEST_READABLE_SCHEMA = 2U;
 constexpr size_t JSON_DOCUMENT_CAPACITY = JSON_OBJECT_SIZE(11) + JSON_OBJECT_SIZE(7) +
@@ -362,6 +368,8 @@ inline bool deserialize(const char *input, size_t inputLength, Data &data,
                                        ? normalizedSoc
                                        : NAN;
     // Schemas 2-4 do not encode acquisition validity; retain their values without inferring it.
+    // Before record v2 only NTP set the clock.
+    decoded.timeSource = decoded.timestampValid ? TIME_SOURCE_NTP : TIME_SOURCE_NONE;
 
     data = decoded;
     if (reason != nullptr)
@@ -375,11 +383,14 @@ inline bool deserialize(const char *input, size_t inputLength, Data &data,
 // Layout: version u8 | flags u16 | chargerState u8 | sequence u32 |
 // timestampMs u64 | 6 aggregated floats | 3 x (channel flags u8 + 6 floats) |
 // 3 battery floats | 3 microSD doubles | CRC32 u32.
+// Schema 6 inserts before the CRC: 3 x channel BSEC2 byte (bits 0-1 CO2eq
+// accuracy, bit 2 stabilized) | time source u8 | configuration hash u16.
 // ---------------------------------------------------------------------------
 constexpr size_t BINARY_CHANNEL_SIZE = 1U + 6U * sizeof(float);
-constexpr size_t BINARY_RECORD_SIZE = 1U + 2U + 1U + 4U + 8U + 6U * sizeof(float) +
-                                      3U * BINARY_CHANNEL_SIZE + 3U * sizeof(float) +
-                                      3U * sizeof(double) + 4U;
+constexpr size_t BINARY_RECORD_SIZE_V5 = 1U + 2U + 1U + 4U + 8U + 6U * sizeof(float) +
+                                         3U * BINARY_CHANNEL_SIZE + 3U * sizeof(float) +
+                                         3U * sizeof(double) + 4U;
+constexpr size_t BINARY_RECORD_SIZE = BINARY_RECORD_SIZE_V5 + 3U + 1U + 2U;
 
 inline uint32_t crc32(const uint8_t *data, size_t length)
 {
@@ -509,6 +520,12 @@ inline void serializeBinary(const Data &data, uint8_t (&output)[BINARY_RECORD_SI
     writer.put<double>(data.sdPercentage);
     writer.put<double>(data.sdUsedKiloBytes);
     writer.put<double>(data.sdTotalKiloBytes);
+    const SensorChannelData *channels[3] = {&data.internal, &data.e0, &data.e1};
+    for (const SensorChannelData *channel : channels)
+        writer.put<uint8_t>(static_cast<uint8_t>((channel->co2Accuracy & 0x03U) |
+                                                 (channel->bsecStabilized ? 0x04U : 0U)));
+    writer.put<uint8_t>(data.timeSource);
+    writer.put<uint16_t>(data.cfgHash);
     writer.put<uint32_t>(crc32(output, writer.size()));
 }
 
@@ -520,13 +537,17 @@ inline bool deserializeBinary(const uint8_t *input, size_t inputLength, Data &da
             *reason = message;
         return false;
     };
-    if (input == nullptr || inputLength != BINARY_RECORD_SIZE)
+    if (input == nullptr || inputLength == 0U)
         return fail("BINARY_SIZE");
-    if (input[0] != BINARY_SCHEMA_VERSION)
+    const bool schema6 = input[0] == BINARY_SCHEMA_VERSION;
+    if (!schema6 && input[0] != BINARY_SCHEMA_VERSION_V5)
         return fail("SCHEMA_MISMATCH");
+    const size_t expectedSize = schema6 ? BINARY_RECORD_SIZE : BINARY_RECORD_SIZE_V5;
+    if (inputLength != expectedSize)
+        return fail("BINARY_SIZE");
     uint32_t storedCrc = 0U;
-    memcpy(&storedCrc, input + BINARY_RECORD_SIZE - 4U, sizeof(storedCrc));
-    if (storedCrc != crc32(input, BINARY_RECORD_SIZE - 4U))
+    memcpy(&storedCrc, input + expectedSize - 4U, sizeof(storedCrc));
+    if (storedCrc != crc32(input, expectedSize - 4U))
         return fail("CRC_MISMATCH");
 
     Data decoded{};
@@ -552,6 +573,23 @@ inline bool deserializeBinary(const uint8_t *input, size_t inputLength, Data &da
     decoded.sdUsedKiloBytes = reader.get<double>();
     decoded.sdTotalKiloBytes = reader.get<double>();
     decoded.timestampValid = (flags & FLAG_TIMESTAMP_VALID) != 0U;
+    if (schema6)
+    {
+        SensorChannelData *channels[3] = {&decoded.internal, &decoded.e0, &decoded.e1};
+        for (SensorChannelData *channel : channels)
+        {
+            const uint8_t bsec = reader.get<uint8_t>();
+            channel->co2Accuracy = bsec & 0x03U;
+            channel->bsecStabilized = (bsec & 0x04U) != 0U;
+        }
+        decoded.timeSource = reader.get<uint8_t>();
+        decoded.cfgHash = reader.get<uint16_t>();
+    }
+    else
+    {
+        // Schema 5: before record v2 only NTP set the clock.
+        decoded.timeSource = decoded.timestampValid ? TIME_SOURCE_NTP : TIME_SOURCE_NONE;
+    }
     decoded.environmentalValid = (flags & FLAG_ENVIRONMENTAL_VALID) != 0U;
     decoded.brightnessValid = (flags & FLAG_BRIGHTNESS_VALID) != 0U;
     decoded.fuelGaugeValid = (flags & FLAG_FUEL_GAUGE_VALID) != 0U;

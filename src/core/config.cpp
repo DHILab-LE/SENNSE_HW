@@ -16,7 +16,7 @@ const char *CONFIG_NAMESPACE = "device_config";
 const char *SPIFFS_WIFI_CA_FILE = "/wifi_ca.pem";
 bool configLoadedFromSPIFFS = false;
 static constexpr const char *CONFIG_SCHEMA_KEY = "cfgSchema";
-static constexpr uint8_t CONFIG_SCHEMA_VERSION = 6U;
+static constexpr uint8_t CONFIG_SCHEMA_VERSION = 7U;
 static bool configNeedsExternalMigrationSave = false;
 
 namespace
@@ -160,6 +160,37 @@ struct DeviceConfigV5
     char wifiEapUsername[65];
 };
 
+// Preferences layout of configuration schema 6 (before the per-channel values setting).
+struct DeviceConfigV6
+{
+    bool onboardingCompleted;
+    char wifiSSID[32];
+    char wifiPassword[64];
+    IPAddress staticIP;
+    char thingsBoardToken[32];
+    char thingsBoardServer[64];
+    uint16_t thingsBoardPort;
+    uint32_t maxMessageSize;
+    bool loraEnabled;
+    char loraDevEUI[17];
+    char loraAppEUI[17];
+    char loraAppKey[33];
+    uint8_t loraAppPort;
+    bool connectionPriority;
+    bool bmeCalibrationMode;
+    bool externalSensorsEnabled;
+    char firmwareTitle[32];
+    char firmwareVersion[16];
+    uint8_t firmwareFailureRetries;
+    uint16_t firmwarePacketSize;
+    uint32_t baseIntervalSeconds;
+    uint16_t dataSendEvery;
+    uint8_t wifiAuthMode;
+    char wifiEapIdentity[65];
+    char wifiEapUsername[65];
+    bool sdLogEnabled;
+};
+
 template <typename OldConfig>
 void copyCommonConfig(const OldConfig &old)
 {
@@ -189,6 +220,7 @@ void copyCommonConfig(const OldConfig &old)
     deviceConfig.wifiEapIdentity[0] = '\0';
     deviceConfig.wifiEapUsername[0] = '\0';
     deviceConfig.sdLogEnabled = DEFAULT_CONFIG.sdLogEnabled;
+    deviceConfig.sendChannelValues = DEFAULT_CONFIG.sendChannelValues;
 }
 
 bool isValidHexField(const char *value, size_t expectedLength)
@@ -237,7 +269,7 @@ const DeviceConfig DEFAULT_CONFIG = {
 
     // Firmware defaults
     "SENNSE", // firmwareTitle
-    "0.0.18", // firmwareVersion
+    "0.1.0", // firmwareVersion
     12,      // firmwareFailureRetries
     4096,    // firmwarePacketSize
 
@@ -250,7 +282,9 @@ const DeviceConfig DEFAULT_CONFIG = {
     "",                 // wifiEapIdentity
     "",                 // wifiEapUsername
 
-    true                // sdLogEnabled
+    true,               // sdLogEnabled
+
+    false               // sendChannelValues
 };
 
 // Initialize SPIFFS filesystem
@@ -361,6 +395,8 @@ bool loadConfigFromSPIFFS()
 
     // Missing key (configuration files written before schema 6): log on.
     deviceConfig.sdLogEnabled = doc["sdLogEnabled"] | DEFAULT_CONFIG.sdLogEnabled;
+    // Missing key (configuration files written before schema 7): off.
+    deviceConfig.sendChannelValues = doc["sendChannelValues"] | DEFAULT_CONFIG.sendChannelValues;
 
     // Firmware Configuration (always use defaults for version/title)
     strlcpy(deviceConfig.firmwareTitle, DEFAULT_CONFIG.firmwareTitle, sizeof(deviceConfig.firmwareTitle));
@@ -412,6 +448,7 @@ bool saveConfigToSPIFFS()
     doc["bmeCalibrationMode"] = deviceConfig.bmeCalibrationMode;
     doc["externalSensorsEnabled"] = deviceConfig.externalSensorsEnabled;
     doc["sdLogEnabled"] = deviceConfig.sdLogEnabled;
+    doc["sendChannelValues"] = deviceConfig.sendChannelValues;
 
     // Firmware Configuration
     doc["firmwareTitle"] = deviceConfig.firmwareTitle;
@@ -498,6 +535,28 @@ bool loadConfig()
         deviceConfig.externalSensorsEnabled = previous.e0Enabled || previous.e1Enabled;
         SENNSE_DEBUG_PRINTF("[CONFIG] Migrated schema 2 e0Enabled/e1Enabled to externalSensorsEnabled=%s\n",
                             deviceConfig.externalSensorsEnabled ? "true" : "false");
+        saveConfig();
+        return true;
+    }
+
+    if (configSchema == 6U && configSize == sizeof(DeviceConfigV6))
+    {
+        DeviceConfigV6 previous{};
+        const size_t bytesRead = prefs.getBytes("config", &previous, sizeof(previous));
+        prefs.end();
+        if (bytesRead != sizeof(previous))
+        {
+            SENNSE_DEBUG_PRINTLN("[CONFIG][ERROR] Failed to read schema 6 Preferences configuration");
+            deviceConfig = DEFAULT_CONFIG;
+            return false;
+        }
+        copyCommonConfig(previous);
+        deviceConfig.externalSensorsEnabled = previous.externalSensorsEnabled;
+        deviceConfig.wifiAuthMode = previous.wifiAuthMode;
+        strlcpy(deviceConfig.wifiEapIdentity, previous.wifiEapIdentity, sizeof(deviceConfig.wifiEapIdentity));
+        strlcpy(deviceConfig.wifiEapUsername, previous.wifiEapUsername, sizeof(deviceConfig.wifiEapUsername));
+        deviceConfig.sdLogEnabled = previous.sdLogEnabled;
+        SENNSE_DEBUG_PRINTLN("[CONFIG] Migrated schema 6 configuration (per-channel values: off)");
         saveConfig();
         return true;
     }

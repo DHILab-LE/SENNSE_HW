@@ -131,20 +131,39 @@ struct BsecRtcSlot
     BsecNvsStateRecord record;     // last exported state (validated like an NVS record)
     uint32_t secondsSinceNvsSave;  // acquisition time accumulated since the last NVS write
     bool nvsUpToDateOnce;          // NVS holds a record written or restored since power-up
+    uint32_t sensorId;             // BME688 unique ID of the sensor that produced the state
 };
 
 // One slot per BSEC instance: INTERNAL, E0, E1.
 RTC_DATA_ATTR static BsecRtcSlot bsecRtcSlots[3];
 
-static BsecRtcSlot *bsecRtcSlotFor(const char *nameSpace)
+// The state stays bound to the port, and records the BME688 that produced it
+// (record v2): a state saved by another sensor is discarded at load, so one
+// sensor's calibration is never applied to another. Kept under its own key,
+// next to the state record, so that states saved by earlier firmware (no key)
+// are still restored once and then tagged.
+static constexpr char BSEC_NVS_SENSOR_ID_KEY[] = "bmeId";
+
+// Unique ID read from each port's BME688 in this cycle (0 = not read).
+static uint32_t bmeUniqueIds[3] = {0U, 0U, 0U};
+// Kept across deep sleep, cleared at every restart (sensorSetup()).
+RTC_DATA_ATTR static SensorModuleInfo moduleInfo[3];
+
+static int8_t bsecPortIndex(const char *nameSpace)
 {
     if (strcmp(nameSpace, BSEC_NVS_INTERNAL_NAMESPACE) == 0)
-        return &bsecRtcSlots[0];
+        return 0;
     if (strcmp(nameSpace, BSEC_NVS_E0_NAMESPACE) == 0)
-        return &bsecRtcSlots[1];
+        return 1;
     if (strcmp(nameSpace, BSEC_NVS_E1_NAMESPACE) == 0)
-        return &bsecRtcSlots[2];
-    return nullptr;
+        return 2;
+    return -1;
+}
+
+static BsecRtcSlot *bsecRtcSlotFor(const char *nameSpace)
+{
+    const int8_t index = bsecPortIndex(nameSpace);
+    return index >= 0 ? &bsecRtcSlots[index] : nullptr;
 }
 
 // RTC memory holds this power-up's data only after a deep-sleep wake-up.
@@ -749,10 +768,13 @@ void saveBsecConfig()
         memcpy(record.state, exportBuffer, BSEC_MAX_STATE_BLOB_SIZE);
         record.stateCrc = bsecCrc32(record.state, BSEC_MAX_STATE_BLOB_SIZE);
 
+        const int8_t portIndex = bsecPortIndex(nameSpace);
+        const uint32_t sensorId = portIndex >= 0 ? bmeUniqueIds[portIndex] : 0U;
         BsecRtcSlot *const rtcSlot = bsecRtcSlotFor(nameSpace);
         if (rtcSlot != nullptr)
         {
             rtcSlot->record = record;
+            rtcSlot->sensorId = sensorId;
             rtcSlot->secondsSinceNvsSave += SAMPLE_INTERVAL_SECONDS;
             if (rtcSlot->nvsUpToDateOnce && rtcSlot->secondsSinceNvsSave < BSEC_NVS_SAVE_PERIOD_S)
             {
@@ -772,6 +794,10 @@ void saveBsecConfig()
         }
         const size_t written = statePrefs.putBytes(BSEC_NVS_STATE_KEY, &record, sizeof(record));
         statePrefs.putULong64(BSEC_NVS_CLOCK_KEY, bsecClock64Ms());
+        if (sensorId != 0U)
+            statePrefs.putUInt(BSEC_NVS_SENSOR_ID_KEY, sensorId);
+        else if (statePrefs.isKey(BSEC_NVS_SENSOR_ID_KEY))
+            statePrefs.remove(BSEC_NVS_SENSOR_ID_KEY);
         statePrefs.end();
         if (written != sizeof(record))
         {
@@ -818,14 +844,22 @@ enum class BsecStateLoadResult : uint8_t
     BSEC_REJECTED
 };
 
+/** @brief True when a stored sensor ID (0 = not recorded) allows the state for @p sensorId. */
+static bool bsecSensorIdMatches(uint32_t storedId, uint32_t sensorId)
+{
+    return storedId == 0U || sensorId == 0U || storedId == sensorId;
+}
+
 static BsecStateLoadResult loadBsecState(Bsec2 &sensor, uint8_t address,
-                                         const char *nameSpace, const char *label)
+                                         const char *nameSpace, const char *label,
+                                         uint32_t sensorId)
 {
     BsecRtcSlot *const rtcSlot = bsecRtcSlotFor(nameSpace);
     if (rtcSlot != nullptr && bsecRtcCacheUsable())
     {
         const char *rtcReason = nullptr;
-        if (bsecStateRecordMatches(rtcSlot->record, sensor, address, &rtcReason))
+        if (bsecStateRecordMatches(rtcSlot->record, sensor, address, &rtcReason) &&
+            bsecSensorIdMatches(rtcSlot->sensorId, sensorId))
         {
             if (sensor.setState(rtcSlot->record.state) && sensor.status == BSEC_OK)
             {
@@ -887,7 +921,16 @@ static BsecStateLoadResult loadBsecState(Bsec2 &sensor, uint8_t address,
     const size_t readSize = statePrefs.getBytes(BSEC_NVS_STATE_KEY, &record, sizeof(record));
     // 0 for records saved before the clock was stored (27/11/2026).
     const uint64_t savedClockMs = statePrefs.getULong64(BSEC_NVS_CLOCK_KEY, 0U);
+    // 0 for records saved before record v2 (no sensor ID).
+    const uint32_t storedSensorId = statePrefs.getUInt(BSEC_NVS_SENSOR_ID_KEY, 0U);
     statePrefs.end();
+    if (!bsecSensorIdMatches(storedSensorId, sensorId))
+    {
+        Serial.printf("[%s][NVS] LOAD rejected: state saved by BME688 %08lX, sensor on the port is %08lX; using fresh BSEC2 state\n",
+                      label, static_cast<unsigned long>(storedSensorId),
+                      static_cast<unsigned long>(sensorId));
+        return BsecStateLoadResult::INVALID_RECORD;
+    }
     if (savedClockMs > BSEC_CLOCK_MAX_MS)
     {
         Serial.printf("[%s][NVS] LOAD rejected: saved BSEC clock %llu s is not plausible; using fresh BSEC2 state\n",
@@ -963,11 +1006,25 @@ static bool initializeBsecInstance(Bsec2 &sensor, uint8_t address,
     if (sensorAvailable != nullptr)
         *sensorAvailable = beginOk;
     const int8_t bmeStatus = sensor.sensor.status;
+    const int8_t portIndex = bsecPortIndex(stateNamespace);
+    if (portIndex >= 0)
+        bmeUniqueIds[portIndex] = 0U;
     if (!beginOk)
     {
         Serial.printf("[SENSORS][%s] BME688 initialization failed addr=0x%02X BME68x=%d BSEC=%d\n",
                       label, address, bmeStatus, sensor.status);
         return false;
+    }
+    // Unique ID (register 0x83, not in the public datasheet). Logged after a
+    // cold boot and whenever it differs from the sensor seen before on the port.
+    const uint32_t sensorId = sensor.sensor.getUniqueId();
+    if (portIndex >= 0)
+    {
+        const uint32_t previousId = bsecRtcCacheUsable() ? bsecRtcSlots[portIndex].sensorId : 0U;
+        bmeUniqueIds[portIndex] = sensorId;
+        if (previousId != sensorId)
+            Serial.printf("[SENSORS][%s] BME688 unique ID %08lX\n", label,
+                          static_cast<unsigned long>(sensorId));
     }
     SENNSE_DEBUG_PRINTF("[SENSORS][%s] BME688 initialized addr=0x%02X BSEC=%d version=%u.%u.%u.%u\n",
                         label, address, sensor.status, sensor.version.major, sensor.version.minor,
@@ -981,7 +1038,7 @@ static bool initializeBsecInstance(Bsec2 &sensor, uint8_t address,
     }
     SENNSE_DEBUG_PRINTF("[SENSORS][%s] BSEC2 configuration applied\n", label);
 
-    const BsecStateLoadResult stateLoad = loadBsecState(sensor, address, stateNamespace, label);
+    const BsecStateLoadResult stateLoad = loadBsecState(sensor, address, stateNamespace, label, sensorId);
     if (stateLoad == BsecStateLoadResult::BSEC_REJECTED &&
         !initializeFreshBsecState(sensor, address, label))
     {
@@ -1110,6 +1167,10 @@ static void copyBsecSampleToChannel(const BmeOutputSample &sample,
     channel.pressure = sample.pressureHpa;
     channel.co2Equivalent = sample.co2Equivalent;
     channel.dewPoint = calculateDewPoint(channel.temperature, channel.humidity);
+    channel.co2Accuracy = sample.co2Accuracy > 3U ? 3U : sample.co2Accuracy;
+    // Stabilization status output: 1 when the sensor has stabilized.
+    channel.bsecStabilized = sample.hasStabilization && isfinite(sample.stabilization) &&
+                             sample.stabilization >= 0.5f;
 }
 
 static bool readExternalBrightness(const char *slotLabel, uint8_t address, float &brightness)
@@ -1240,6 +1301,8 @@ void sensorSetup()
         bsecClockOffsetMs = 0ULL - bsecRtcMs(); // BSEC clock restarts at 0 (see bsecClockMs())
         chargeRestartDone = false;
         lastChargeRestartMs = 0U;
+        for (SensorModuleInfo &info : moduleInfo)
+            info = SensorModuleInfo{};
     }
     sensorsInitializationOk = true;
     ambientLightInitialized = false;
@@ -1445,6 +1508,24 @@ Data sensorRead()
     else
         Serial.println("[SENSORS] Brightness: no valid light sensor");
 
+    // Modules for the sensorModules attribute: a sensor that answered once
+    // since the restart stays listed, marked not responding when it stops.
+    const SensorChannelData *portChannels[3] = {&data.internal, &data.e0, &data.e1};
+    for (uint8_t i = 0U; i < 3U; ++i)
+    {
+        SensorModuleInfo &info = moduleInfo[i];
+        info.bme688Responding = portChannels[i]->bmeAvailable;
+        info.opt3004Responding = portChannels[i]->lightAvailable;
+        if (info.bme688Responding)
+        {
+            info.bme688Seen = true;
+            if (bmeUniqueIds[i] != 0U)
+                info.bme688Id = bmeUniqueIds[i];
+        }
+        if (info.opt3004Responding)
+            info.opt3004Seen = true;
+    }
+
     if (data.environmentalValid)
         compensateFuelGaugeTemperature(data.temperature);
     updatePowerReadings();
@@ -1467,4 +1548,25 @@ Data sensorRead()
         data.chargerFault = latestCharger.fault;
     }
     return data;
+}
+
+SensorModuleInfo sensorModuleInfo(uint8_t port)
+{
+    return port < 3U ? moduleInfo[port] : SensorModuleInfo{};
+}
+
+uint32_t bsecConfigCrc32()
+{
+    return bsecCrc32(bsecConfigBme688Lp33v4d, sizeof(bsecConfigBme688Lp33v4d));
+}
+
+const char *bsecVersionText()
+{
+    // The library version is read by begin(), which runs every cycle on the
+    // internal sensor before any attribute is published.
+    static char text[48];
+    snprintf(text, sizeof(text), "%u.%u.%u.%u/bme688_sel_33v_300s_4d",
+             bme.version.major, bme.version.minor,
+             bme.version.major_bugfix, bme.version.minor_bugfix);
+    return text;
 }

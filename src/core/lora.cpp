@@ -11,6 +11,7 @@
 #include <esp_sleep.h>
 
 #include "config.h"
+#include "network.h"
 #include "pins.h"
 #include "board_power.h"
 #include "logging.h"
@@ -20,6 +21,36 @@ static bool lmicReady = false;         // LMIC initialized
 static bool loraJoined = false;        // Set on EV_JOINED
 static bool loraTxPending = false;
 static bool loraTxComplete = false;
+// Set when LMIC dropped the uplink because the frame (payload plus MAC
+// answers in FOpts) exceeds the limit of the data rate (TXRX_LENERR).
+static bool loraLengthError = false;
+// Layout of the record being sent: version 2, or version 1 after a length error.
+static TelemetryRecord::Layout loraLayout = TelemetryRecord::Layout::V2;
+static bool networkTimeRequested = false;
+
+// ---- Network time (LoRaWAN DeviceTimeReq, record v2) ----
+// GPS time started on 1980-01-06; UTC is behind it by the leap seconds added
+// since then: 18 since 1 January 2017 (no leap second announced since).
+static constexpr int64_t GPS_TO_UNIX_OFFSET_S = 315964800;
+static constexpr int64_t GPS_UTC_LEAP_SECONDS = 18;
+
+static void onNetworkTime(void *, int flagSuccess)
+{
+    networkTimeRequested = false;
+    lmic_time_reference_t reference;
+    if (!flagSuccess || !LMIC_getNetworkTimeReference(&reference))
+    {
+        Serial.println("[LORA] Network time: no answer");
+        return;
+    }
+    // tNetwork is the GPS time of the end of the uplink, tLocal the same
+    // instant on the LMIC clock: add the time elapsed since then.
+    const int64_t elapsedMs = osticks2ms(os_getTime() - reference.tLocal);
+    const int64_t utcMs = (static_cast<int64_t>(reference.tNetwork) + GPS_TO_UNIX_OFFSET_S -
+                           GPS_UTC_LEAP_SECONDS) * 1000 + elapsedMs;
+    setSystemTimeFromNetwork(static_cast<time_t>(utcMs / 1000),
+                             static_cast<uint32_t>((utcMs % 1000) * 1000));
+}
 
 static uint8_t devEui_lsb[8];
 static uint8_t appEui_lsb[8];
@@ -105,6 +136,40 @@ static void saveLoraSession()
     loraSession = session;
 }
 
+// The node transmits with LoRa modulation only. In EU868 a network server
+// may add an FSK channel (DR7, 868.8 MHz) with NewChannelReq and then move
+// the node to DR7 with ADR; LMIC does not end the TX/RX procedure reliably
+// with FSK receive windows, so the uplink reaches the gateway but
+// EV_TXCOMPLETE never arrives. Removing DR7 from every channel also makes
+// LMIC refuse a later LinkADRReq to DR7 (data rate not feasible).
+static void restrictToLoRaModulation()
+{
+#if defined(CFG_eu868)
+    const u2_t fskBit = static_cast<u2_t>(1U << DR_FSK);
+    for (u1_t channel = 0; channel < MAX_CHANNELS; ++channel)
+    {
+        if ((LMIC.channelDrMap[channel] & fskBit) == 0U)
+            continue;
+        LMIC.channelDrMap[channel] &= static_cast<u2_t>(~fskBit);
+        if (LMIC.channelDrMap[channel] == 0U)
+            LMIC.channelMap &= static_cast<u2_t>(~(1U << channel));
+    }
+    if (LMIC.datarate == DR_FSK)
+    {
+        Serial.println("[LORA] FSK data rate refused: back to SF7");
+        LMIC_setDrTxpow(DR_SF7, KEEP_TXPOW);
+    }
+#endif
+}
+
+// LMIC accepts a new uplink only when nothing of its own is pending: a
+// joining procedure, a TX/RX cycle, queued data, or an empty uplink that
+// carries MAC answers (OP_POLL). Same test as LMIC's isTxPathBusy().
+static bool txPathBusy()
+{
+    return (LMIC.opmode & (OP_POLL | OP_TXDATA | OP_JOINING | OP_TXRXPEND)) != 0U;
+}
+
 // After LMIC_reset(): replaces the join with the saved session.
 static void restoreLoraSession()
 {
@@ -124,6 +189,7 @@ static void restoreLoraSession()
     LMIC.rx1DrOffset = session.rx1DrOffset;
     LMIC_setDrTxpow(session.datarate, session.adrTxPow);
     LMIC.adrAckReq = session.adrAckReq;
+    restrictToLoRaModulation();
 }
 
 constexpr uint8_t QUEUE_ERROR_GROUP_COUNT = 5U;
@@ -257,15 +323,34 @@ static bool do_send(const TelemetryRecord::Record &record, QueueAttemptErrors &q
 {
     if (!lmicReady)
         return false;
-    if (LMIC.opmode & OP_TXRXPEND)
+    if (txPathBusy())
         return false;
+    restrictToLoRaModulation();
+
+    // Nodes without NTP ask the network for the time with this uplink.
+    if (!networkTimeRequested && networkTimeWanted())
+    {
+        networkTimeRequested = true;
+        LMIC_requestNetworkTime(onNetworkTime, nullptr);
+    }
+
     uint8_t payload[TelemetryRecord::BINARY_SIZE];
     size_t length = 0U;
-    if (!TelemetryRecord::encodeBinary(record, payload, sizeof(payload), length))
+    if (!TelemetryRecord::encodeBinary(record, payload, sizeof(payload), length, loraLayout))
         return false;
 
-    const auto result = LMIC_setTxData2(deviceConfig.loraAppPort ? deviceConfig.loraAppPort : 2,
-                                        payload, static_cast<u1_t>(length), 0);
+    const u1_t port = deviceConfig.loraAppPort ? deviceConfig.loraAppPort : 2;
+    auto result = LMIC_setTxData2(port, payload, static_cast<u1_t>(length), 0);
+    if (result == LMIC_ERROR_TX_NOT_FEASIBLE && loraLayout == TelemetryRecord::Layout::V2)
+    {
+        // No data rate carries 45 bytes: fall back to the version 1 layout.
+        loraLayout = TelemetryRecord::Layout::V1;
+        if (TelemetryRecord::encodeBinary(record, payload, sizeof(payload), length, loraLayout))
+        {
+            Serial.println("[LORA] Record v2 does not fit; sent in the v1 layout (36 B)");
+            result = LMIC_setTxData2(port, payload, static_cast<u1_t>(length), 0);
+        }
+    }
     if (result != LMIC_ERROR_SUCCESS)
     {
         recordQueueError(queueErrors, result, static_cast<uint16_t>(length), LMIC.opmode);
@@ -273,6 +358,7 @@ static bool do_send(const TelemetryRecord::Record &record, QueueAttemptErrors &q
     }
     loraTxPending = true;
     loraTxComplete = false;
+    loraLengthError = false;
     Serial.printf("[LORA] Uplink queued | %s record | payload: %u B\n",
                   record.origin == TelemetryRecord::Origin::Buffered ? "buffered" : "live",
                   static_cast<unsigned>(length));
@@ -392,6 +478,15 @@ bool loraJoinAndSend(const TelemetryRecord::Record &record, uint8_t maxAttempts,
             return false;
     }
 
+    // After a fresh join the network sends MAC commands (NewChannelReq,
+    // LinkADRReq). LMIC answers each one with its own uplink, waiting for the
+    // 1% duty cycle (about 7 s each), and accepts no data meanwhile. That time
+    // is granted on top of the attempt windows, up to this limit per record.
+    constexpr uint32_t MAC_ANSWER_GRACE_MS = 40000U;
+    uint32_t graceLeftMs = MAC_ANSWER_GRACE_MS;
+    loraLayout = TelemetryRecord::Layout::V2;
+    loraLengthError = false;
+
     for (uint8_t attempt = 1; attempt <= maxAttempts; ++attempt)
     {
         QueueAttemptErrors queueErrors{};
@@ -403,21 +498,37 @@ bool loraJoinAndSend(const TelemetryRecord::Record &record, uint8_t maxAttempts,
         {
             LMIC_startJoining();
         }
-        unsigned long start = millis();
+        const uint32_t start = millis();
+        uint32_t lastMs = start;
+        uint32_t windowMs = perAttemptMs;
         bool sent = false;
-        while (millis() - start < perAttemptMs)
+        while (millis() - start < windowMs)
         {
             os_runloop_once();
+            const uint32_t nowMs = millis();
+            const uint32_t stepMs = nowMs - lastMs;
+            lastMs = nowMs;
             if (joining && loraJoined)
             {
                 PHASE_END(LoRaJoin);
                 joining = false;
             }
-            if (!sent && loraJoined && !(LMIC.opmode & OP_TXRXPEND))
+            if (!sent && loraJoined)
             {
-                sent = do_send(record, queueErrors);
-                if (sent)
-                    PHASE_BEGIN(LoRaUplink);
+                if (txPathBusy())
+                {
+                    // LMIC is sending its own MAC answers: wait for them
+                    // without using up this record's attempt window.
+                    const uint32_t extraMs = stepMs < graceLeftMs ? stepMs : graceLeftMs;
+                    windowMs += extraMs;
+                    graceLeftMs -= extraMs;
+                }
+                else
+                {
+                    sent = do_send(record, queueErrors);
+                    if (sent)
+                        PHASE_BEGIN(LoRaUplink);
+                }
             }
             delay(2);
         }
@@ -428,9 +539,10 @@ bool loraJoinAndSend(const TelemetryRecord::Record &record, uint8_t maxAttempts,
         {
             // TXCOMPLETE includes the unconfirmed uplink's local receive-window
             // processing, which can extend beyond the join/send-attempt window.
+            // Right after a MAC answer the duty cycle can hold the uplink ~7 s.
             const uint32_t txWaitStart = millis();
-            constexpr uint32_t TX_COMPLETE_TIMEOUT_MS = 12000U;
-            while (!loraTxComplete && millis() - txWaitStart < TX_COMPLETE_TIMEOUT_MS)
+            constexpr uint32_t TX_COMPLETE_TIMEOUT_MS = 15000U;
+            while (!loraTxComplete && !loraLengthError && millis() - txWaitStart < TX_COMPLETE_TIMEOUT_MS)
             {
                 os_runloop_once();
                 delay(2);
@@ -440,6 +552,17 @@ bool loraJoinAndSend(const TelemetryRecord::Record &record, uint8_t maxAttempts,
             {
                 loraTxComplete = false;
                 return true;
+            }
+            if (loraLengthError && loraLayout == TelemetryRecord::Layout::V2)
+            {
+                // At DR0-DR2 the MAC answers in FOpts left no room for 45 bytes.
+                // LMIC keeps the answers for the next uplink; the record goes
+                // in the v1 layout, which leaves room for them.
+                loraLengthError = false;
+                loraLayout = TelemetryRecord::Layout::V1;
+                Serial.printf("[LORA] Record v2 too long at DR%u with MAC answers; retrying in the v1 layout (36 B)\n",
+                              static_cast<unsigned>(LMIC.datarate));
+                continue;
             }
             Serial.println("[LORA] TX procedure: FAILED | sample remains pending");
             return false;
@@ -460,6 +583,7 @@ void onEvent(ev_t ev)
     case EV_JOINED:
         Serial.println("[LORA] Join: OK");
         loraJoined = true;
+        restrictToLoRaModulation();
         saveLoraSession();
         break;
     case EV_JOIN_FAILED:
@@ -474,8 +598,27 @@ void onEvent(ev_t ev)
         Serial.println("[LORA] No answer from the network for many uplinks (link dead)");
         break;
     case EV_TXCOMPLETE:
+        if (LMIC.txrxFlags & TXRX_LENERR)
+        {
+            // Frame too long for the data rate: nothing was transmitted.
+            Serial.printf("[LORA] Uplink dropped by LMIC: frame too long at DR%u\n",
+                          static_cast<unsigned>(LMIC.datarate));
+            if (loraTxPending)
+            {
+                loraTxPending = false;
+                loraLengthError = true;
+            }
+            break;
+        }
         // Local completion of the unconfirmed TX/RX procedure; not a remote ACK.
-        Serial.println("[LORA] TX complete");
+        Serial.printf("[LORA] TX complete | DR%u | %lu Hz | uplink counter %lu%s\n",
+                      static_cast<unsigned>(LMIC.datarate),
+                      static_cast<unsigned long>(LMIC.freq),
+                      static_cast<unsigned long>(LMIC.seqnoUp),
+                      loraTxPending ? "" : " | network MAC answer");
+        // Downlink MAC commands (NewChannelReq, LinkADRReq) were applied in
+        // this cycle: drop FSK again before the next uplink.
+        restrictToLoRaModulation();
         if (loraTxPending)
         {
             loraTxPending = false;

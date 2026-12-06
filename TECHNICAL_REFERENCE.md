@@ -319,13 +319,13 @@ A BME688 sample is **valid** when all four outputs were produced inside the acqu
 
 | Item | Detail |
 |---|---|
-| Storage | NVS. Namespace `bsec2m2_i` (internal), `bsec2m2_e0` (E0) or `bsec2m2_e` (E1); key `record` |
+| Storage | NVS. Namespace `bsec2m2_i` (internal), `bsec2m2_e0` (E0) or `bsec2m2_e` (E1); key `record`, and since 0.1.0 key `bmeId` (uint32, `Bme68x::getUniqueId()` of the sensor that produced the state) |
 | Record | Magic `SNM2`, schema 1, sensor address, BSEC version (4 bytes), state size, CRC-32 of the configuration blob, CRC-32 of the state, state blob |
-| Load | At every initialization. The record is rejected, and a fresh state used, on a size, magic, schema, address, BSEC-version, state-size, configuration-CRC, empty-state or state-CRC mismatch. If BSEC2 rejects a valid record, the instance is re-initialized with a fresh state. |
+| Load | At every initialization. The record is rejected, and a fresh state used, on a size, magic, schema, address, BSEC-version, state-size, configuration-CRC, empty-state or state-CRC mismatch. Since 0.1.0 it is also rejected when `bmeId` differs from the unique ID of the sensor now on the port (log `LOAD rejected: state saved by BME688 …`); a state without `bmeId` (saved by earlier firmware) is restored once and then saved with it. The same check applies to the copy in RTC memory. If BSEC2 rejects a valid record, the instance is re-initialized with a fresh state. |
 | Save | Before deep sleep, for each initialized instance that produced a valid sample in this cycle. An empty state is never written, and a failed save leaves the previous record in place. |
 | Erase | By a factory reset (the whole NVS partition) |
 
-The state is bound to the **port and address**, not to a physical sensor module. A module moved to another port or board does not take its calibration history along, and a replaced sensor inherits the previous state.
+Until 0.0.18 the state was bound to the **port and address** only, so a replaced sensor inherited the previous state. Since 0.1.0 it is also bound to the BME688 unique ID: a replaced sensor starts from a fresh state. A module moved to another port or board still does not take its calibration history along. The unique ID is printed at every cold boot (`[SENSORS][BSEC-…] BME688 unique ID …`) and published in `sensorModules` (section 8.4). On HW-01 the internal sensor and the E0 module, from the same production lot, report different IDs (06/12/2026).
 
 ### 4.4 `bmeCalibrationMode`
 
@@ -447,7 +447,8 @@ Both transports use one MQTT client (`thingsboard_client.cpp`) over a plain TCP 
 | Region and class | EU868, class A. Ping slots and beacons are disabled. |
 | Activation | OTAA with DevEUI, AppEUI/JoinEUI and AppKey from the configuration (hex, MSB first; converted to the byte order LMIC expects) |
 | Data rate and power | ADR enabled. Initial setting SF9 at 14 dBm (`LMIC_setDrTxpow`). Clock error tolerance 1 %. |
-| Uplink | Unconfirmed, FPort `loraAppPort` (2 if 0), one 36-byte record per uplink |
+| Uplink | Unconfirmed, FPort `loraAppPort` (2 if 0), one record per uplink: 45 bytes (payload version 2, since 0.1.0), or 36 bytes (version 1) when 45 bytes do not fit (section 7.3) |
+| Network time | Since 0.1.0, `LMIC_requestNetworkTime()` (DeviceTimeReq, built with `LMIC_ENABLE_DeviceTimeReq=1`) with an uplink when the clock was never set by NTP or the last network time is older than 24 h. GPS time is converted to UTC (offset 315964800 s, 18 leap seconds) plus the time elapsed since the uplink; log `[TIME] Clock set by the LoRaWAN network (DeviceTimeReq): <UTC>`. Answered by the RAK7268V2 built-in network server in the test of 06/12/2026 (clock within a few seconds of UTC). |
 | Downlinks | Not processed (their size is printed in debug builds only) |
 | Session | Since 0.0.7, kept across deep sleep in RTC memory (`LoraRtcSession` in `lora.cpp`): network ID, DevAddr, session keys, uplink and downlink counters, data rate, ADR TX power, link-check counter (`adrAckReq`), RX2 and RX1 parameters, channels. Saved on `EV_JOINED` and at the end of every LoRaWAN session (`loraEnd()`), restored with `LMIC_setSession()` at the next deep-sleep wake-up. A new OTAA join happens after any boot that is not a deep-sleep wake-up, when DevEUI, AppEUI or AppKey change, and when LMIC itself decides to rejoin (link check: ADRACKReq after 64 uplinks without a downlink, lower data rate every 32 further uplinks, rejoin at the lowest one). Log: `[LORA] Session restored | DevAddr … | uplink counter N`. **Not yet tested over the air.** Before 0.0.7 every LoRaWAN cycle performed a new OTAA join. |
 | Duty cycle | Enforced by LMIC. Queued records are sent one per uplink, oldest first. |
@@ -507,7 +508,12 @@ The firmware publishes to the MQTT topic `v1/devices/me/telemetry`. With a valid
 | `data_batteryVoltage` | 0.001 V | `data_sdUsedKiloBytes` | KiB, only when valid |
 | `data_batteryPresent` | boolean | `data_sdTotalKiloBytes` | KiB, only when valid |
 | `data_sampleOrigin` | `LIVE` or `BUFFERED` | `data_currentConnection` | `Ethernet`, `WiFi`, `LoRa` |
-| `data_recordVersion` | 1 | | |
+| `data_recordVersion` | 2 (1 before 0.1.0) | `data_seq` | record sequence number (section 7.6) |
+| `data_tsSource` | `ntp`, `network` or `none` | `data_validity` | bit mask, below |
+| `data_co2Accuracy` | BSEC2 accuracy 0–3 | `data_bsecStabilized` | boolean |
+| `data_channels` | bit mask: 0x1 internal, 0x2 E0, 0x4 E1 | `data_cfgHash` | low 16 bits of `cfgCrc32` (section 8.4) |
+
+**Record version 2 (since 0.1.0).** Specified in `docs/specs/telemetry-record-v2.md` of SENNSE_2.0. `data_validity` bits: 0x0001 temperature, 0x0002 humidity, 0x0004 pressure, 0x0008 CO2-equivalent, 0x0010 battery voltage (fuel gauge read and a cell present), 0x0020 state of charge and rate, 0x0040 charger fields, 0x0080/0x0100/0x0200/0x0400 temperature/humidity/pressure/CO2-equivalent saturated at the limit of the encoding, 0x0800 fuel gauge read (`data_batteryPresent` meaningful). A value whose bit is clear is **omitted**, not sent as 0. `data_co2Accuracy` is the minimum and `data_bsecStabilized` the logical AND over the channels in `data_channels`; both are omitted when bit 0x0008 is clear. With the shared attribute `sendChannelValues` (Wi-Fi and Ethernet only) the message also carries `data_ch_<int|e0|e1>_<temperature|humidity|pressure|co2|co2Accuracy|brightness>`; the full JSON is about 700 bytes, about 1 KB with channel values. If it exceeds the MQTT buffer, it is sent without channel values.
 
 **`data_sampleOrigin`.** In this release every valid sample is written to the NVS queue before transmission, and the queue is sent first. A sample is therefore normally delivered as `BUFFERED`, even in the cycle in which it was acquired; `LIVE` appears only when queuing failed. Use `ts` (or the microSD log), not this key, to tell late deliveries apart.
 
@@ -534,10 +540,21 @@ The firmware publishes to the MQTT topic `v1/devices/me/telemetry`. With a valid
 
 Thirty-six bytes fit within the smallest EU868 application payload limit (51 bytes at DR0–DR2). Any change to the layout requires a new format version and a matching decoder.
 
+**Version 2 (45 bytes, since 0.1.0).** Byte 0 is `2`; bytes 1–35 as in version 1, with invalid values encoded as 0 and marked by the validity mask. Then:
+
+| Offset | Size | Field | Encoding |
+|---:|---:|---|---|
+| 36 | 4 | Sequence | uint32 (`data_seq`) |
+| 40 | 2 | Validity | uint16 (`data_validity`) |
+| 42 | 1 | Status | bits 0–1 time source (0 none, 1 NTP, 2 network), bits 2–3 CO2eq accuracy, bit 4 BSEC2 stabilized, bits 5–7 channels (internal, E0, E1) |
+| 43 | 2 | Configuration hash | uint16 (`data_cfgHash`) |
+
+When MAC answers in FOpts leave less room than 45 bytes at the current data rate (LMIC `LMIC_ERROR_TX_NOT_FEASIBLE` or `TXRX_LENERR`), the record is sent once more as version 1 (36 bytes). Tested on HW-01 on 06/12/2026: 45-byte uplinks at DR5, including after a fresh join with five MAC-answer uplinks.
+
 ### 7.4 Decoder `tools/lorawan/sennse_codec.js`
 
 - Entry points: `decodeUplink(input)` (ChirpStack v4, The Things Stack) and `Decode(fPort, bytes, variables)` (ChirpStack v3). It is also usable as a Node.js module.
-- It rejects payloads that are not 36 bytes long or have a format version other than 1. It does not check the FPort.
+- Version 2.0.0 (since 0.1.0) decodes version 1 (36 bytes) and version 2 (45 bytes), omits the values whose validity bit is clear, and adds `data_decoderVersion`. It rejects other lengths and versions. It does not check the FPort. It must be installed on the network server before the first 0.1.0 node.
 - It returns the same keys and values as the ThingsBoard telemetry. `ts` (ms) is present only when the timestamp flag is set; `data_currentConnection` is `"LoRa"`.
 - For ThingsBoard to store buffered records at their acquisition time, the uplink converter must use `ts` as the telemetry timestamp (see the comment at the top of the file).
 
@@ -547,17 +564,20 @@ Files are kept in the `/sennse` directory, are append-only and use CRLF line end
 
 | File | Content |
 |---|---|
-| `records_YYYY-MM.csv` | One line per acquisition, including invalid ones. The month is taken from the record's UTC timestamp. |
-| `records_undated.csv` | Acquisitions without a valid clock |
+| `records2_YYYY-MM.csv` | One line per acquisition, including invalid ones (since 0.1.0; `records_YYYY-MM.csv` before, still pruned). The month is taken from the record's UTC timestamp. |
+| `records2_undated.csv` | Acquisitions without a valid clock (`records_undated.csv` before 0.1.0) |
 | `delivery_YYYY-MM.csv` | One line per delivery event (`SENT` or `DISCARDED`), filed under the month of the event |
 
-`records_*.csv` columns:
+`records2_*.csv` columns (the `records_*.csv` files of earlier firmware stop at `data_recordVersion`):
 
 ```text
 sequence,timestamp_utc,ts,data_environmentalValid,data_temperature,data_humidity,data_dew_point,
 data_pressure,data_co2,data_brightnessValid,data_brightness,data_batteryVoltage,data_batteryPresent,
 data_batterySOC,data_batteryRate,data_chargerState,data_externalPower,data_chargerFault,data_sdValid,
-data_sdPercentage,data_sdUsedKiloBytes,data_sdTotalKiloBytes,data_recordVersion
+data_sdPercentage,data_sdUsedKiloBytes,data_sdTotalKiloBytes,data_recordVersion,ts_source,validity,
+co2_accuracy,bsec_stabilized,channels,cfg_hash,seq_epoch,
+ch_int_temperature,ch_int_humidity,ch_int_pressure,ch_int_co2,ch_int_co2_accuracy,ch_int_brightness,
+ch_e0_…,ch_e1_… (same six quantities)
 ```
 
 `delivery_*.csv` columns:
@@ -568,27 +588,27 @@ sequence,record_timestamp_utc,record_ts,event,transport,event_timestamp_utc,even
 
 - Booleans are written as `true`/`false`. Timestamps appear as ISO 8601 UTC and as milliseconds.
 - Values whose source is invalid are left empty: brightness, battery fields, charger fields and microSD statistics.
-- The environmental values of an invalid sample are written as zero, with `data_environmentalValid` set to `false`.
+- Since 0.1.0, each environmental value whose validity bit is clear is left empty (before: written as zero, with `data_environmentalValid` set to `false`).
 - `SENT` means that the record was handed to the MQTT client or completed a LoRaWAN uplink. `DISCARDED` means it was dropped from a full queue.
 - Delivery events are collected in RAM, up to 16 per cycle, and written after the transmission attempt. Events are lost if power fails before they are written.
 - Format the card as FAT32 (FAT16 for small cards) with the standard cluster size, 32 KB for cards above 32 GB. exFAT has not been tested. A 54 GB card formatted FAT32 with 512-byte clusters was never mounted (29/11/2026); after reformatting with 32 KB clusters it worked.
 - The board has no card-detect line: without a card, a mount attempt fails after about 0.64 s. When the record of a cycle could not be logged because the card did not mount, the delivery events of that cycle are dropped without a second attempt (since 0.0.15). The card is tried again at the next wake-up.
-- When the card is at least 90 % full, whole monthly files (records and delivery) of the oldest month are deleted until usage falls below 85 %. At most 24 months are deleted per session. The current month, the newest month on the card and `records_undated.csv` are never deleted.
+- When the card is at least 90 % full, whole monthly files (records and delivery) of the oldest month are deleted until usage falls below 85 %. At most 24 months are deleted per session. The current month, the newest month on the card and the `undated` files are never deleted.
 - The microSD statistics in a record are read just before the record is written, so the card and the transmission report the same values.
 
 ### 7.6 NVS transmission queue
 
 | Item | Detail |
 |---|---|
-| Namespace | `data_buffer`; keys `schema` (currently 5), `head` (slot of the oldest record), `count`, `b0` … `b4` (binary records), `d0` … `d4` (JSON records written by firmware before 0.0.6) |
-| Content | Since 0.0.6 (schema 5): a 155-byte binary record of the complete `Data` (`serializeBinary()` in `data_buffer_record.h`): version, flags (including the fuel-gauge, SOC and charger validity flags that the JSON record lost), sequence, timestamp, aggregated values, the three channels, battery values and microSD statistics, little-endian, with a CRC-32. Floats are stored as IEEE bits, so NaN and infinities survive. The JSON record of schema 4 took up to about 1.4 KB, about 46 NVS entries instead of about 6. |
+| Namespace | `data_buffer`; keys `schema` (currently 6), `head` (slot of the oldest record), `count`, `b0` … `b4` (binary records), `d0` … `d4` (JSON records written by firmware before 0.0.6) |
+| Content | Since 0.1.0 (schema 6): a 161-byte binary record, the schema 5 record plus BSEC2 accuracy and stabilization per channel (3 bytes), the time source and the configuration hash. Schema 5 records are converted when read (time source none, hash 0), so a queue written by 0.0.6–0.0.18 is kept (log `[BUFFER] Backlog kept (schema 5 -> 6)`). From 0.0.6 to 0.0.18 (schema 5): a 155-byte binary record of the complete `Data` (`serializeBinary()` in `data_buffer_record.h`): version, flags (including the fuel-gauge, SOC and charger validity flags that the JSON record lost), sequence, timestamp, aggregated values, the three channels, battery values and microSD statistics, little-endian, with a CRC-32. Floats are stored as IEEE bits, so NaN and infinities survive. The JSON record of schema 4 took up to about 1.4 KB, about 46 NVS entries instead of about 6. |
 | Capacity | **5 samples** |
-| Policy | Circular queue of 5 slots: adding or removing a sample rewrites one slot and one index. FIFO. Only samples with a valid environmental reading are queued. When the queue is full, the oldest sample is discarded (logged `DISCARDED`) before the new one is added. |
+| Policy | Circular queue of 5 slots: adding or removing a sample rewrites one slot and one index. FIFO. Since 0.1.0 every sample is queued, also without a valid environmental reading (before, only valid ones). When the queue is full, the oldest sample is discarded (logged `DISCARDED`) before the new one is added. |
 | Sending | Oldest first. The first failure stops the transfer, so that a later sample never overtakes an earlier one. Delivered samples are then removed. |
-| Compatibility | A slot is read from `bN` if present, otherwise from the JSON key `dN`; writing a slot removes its `dN`. JSON records of schema 2 and 3 are converted when read: their sequence number is 0, and schema 2 brightness is recomputed. When the stored schema is 2–4 (a queue written by older firmware, or after a downgrade), leftover `bN` records are deleted as stale. Firmware before 0.0.6 does not know schema 5 and deletes the queue (the samples stay on the microSD card). Any other unreadable backlog is deleted the first time the queue is accessed. A record that fails its CRC or size check is reported as `[BUFFER][ERROR] Record N rejected`. |
-| Record counter | Namespace `record_seq`, key `next`. It increases by one per acquisition; 0 means unknown. |
+| Compatibility | A slot is read from `bN` if present, otherwise from the JSON key `dN`; writing a slot removes its `dN`. JSON records of schema 2 and 3 are converted when read: their sequence number is 0, and schema 2 brightness is recomputed. When the stored schema is 2–4 (a queue written by older firmware, or after a downgrade), leftover `bN` records are deleted as stale. Firmware before 0.1.0 does not know schema 6. Firmware before 0.0.6 does not know schema 5 and deletes the queue (the samples stay on the microSD card). Any other unreadable backlog is deleted the first time the queue is accessed. A record that fails its CRC or size check is reported as `[BUFFER][ERROR] Record N rejected`. |
+| Record counter | Namespace `record_seq`, key `next`. It increases by one per acquisition; 0 means unknown. Since 0.1.0 the same namespace holds `epoch`, a random uint32 created when missing (log `[RECORD] New sequence epoch …`), published as the client attribute `seqEpoch` and written in the microSD column `seq_epoch`. A factory reset erases both, so (`seqEpoch`, `data_seq`) identifies a record even when the counter restarts. |
 
-**Records that are not transmitted** stay in the queue until they are delivered or displaced by newer samples. Once displaced, they exist only on the microSD card. With the default timing (300 s acquisitions, transmission every second cycle), five queued samples cover about 25 minutes of outage. A factory reset erases the queue and restarts the record counter at 1, so sequence numbers on the card can repeat after a reset.
+**Records that are not transmitted** stay in the queue until they are delivered or displaced by newer samples. Once displaced, they exist only on the microSD card. With the default timing (300 s acquisitions, transmission every second cycle), five queued samples cover about 25 minutes of outage. A factory reset erases the queue and restarts the record counter at 1, so sequence numbers on the card can repeat after a reset; since 0.1.0 the new `seqEpoch` tells the two series apart.
 
 ### 7.7 Representation of invalid values
 
@@ -597,7 +617,7 @@ sequence,record_timestamp_utc,record_ts,event,transport,event_timestamp_utc,even
 | ThingsBoard / LoRaWAN | Not queued or transmitted (the session still runs, section 6.1) | Values sent as **0** or `false`, with no validity indication | `data_brightnessValid = false`; brightness omitted (LoRaWAN: 0, flag clear) | `data_sdValid = false`; statistics omitted (LoRaWAN: 0, flag clear) |
 | microSD CSV | Written; `data_environmentalValid = false`, values 0 | Fields empty | `data_brightness` empty | Not written |
 
-The record format has no validity flag for the environmental values, the battery values or the charger values. A transmitted 0 V battery voltage or 0 % SOC can therefore mean either a real reading or a failed reading. Only the microSD log distinguishes them.
+The table above describes firmware up to 0.0.18: the record format had no validity flag for the environmental, battery or charger values, so a transmitted 0 V or 0 % could mean a real or a failed reading. **Since 0.1.0** every sample is queued and transmitted; invalid values are omitted from the JSON and marked by `data_validity` in the LoRaWAN payload and the microSD log, where they are left empty.
 
 ### 7.8 `tools/sd/sd_report.py`
 
@@ -626,14 +646,14 @@ python tools/sd/sd_report.py <folder> --not-sent      # also list the records th
 | 5 | `thingsBoardToken` | ≤ 31 chars | empty | Yes | — | MQTT device token |
 | 6 | `thingsBoardServer` | ≤ 63 chars | empty | Yes | — | |
 | 7 | `thingsBoardPort` | uint16 | `1884` | Yes | — | Plain MQTT |
-| 8 | `maxMessageSize` | uint32 | `1024` | Yes | — | MQTT buffer in bytes. The telemetry JSON can be up to 768 bytes, plus about 30 bytes of MQTT overhead. |
+| 8 | `maxMessageSize` | uint32 | `1024` | Yes | — | MQTT buffer in bytes. Since 0.1.0 the firmware uses at least 1536 bytes, whatever the setting: the telemetry JSON is about 700 bytes, about 1 KB with channel values, plus about 30 bytes of MQTT overhead. |
 | 9 | `loraEnabled` | bool | `false` | Yes | `loraEnabled` | |
 | 10 | `loraDevEUI` | 16 hex | empty | Yes | `loraDevEUI` | |
 | 11 | `loraAppEUI` | 16 hex | empty | Yes | `loraAppEUI` | JoinEUI |
 | 12 | `loraAppKey` | 32 hex | empty | Yes | `loraAppKey` | Secret |
 | 13 | `loraAppPort` | uint8 | `2` | 1–223 | 1–255 | 0 is sent as 2 |
 | 14 | `connectionPriority` | bool | `true` | Yes | `connectionPriority` | `true`: ETH → Wi-Fi → LoRa; `false`: ETH → LoRa → Wi-Fi |
-| 15 | `bmeCalibrationMode` | bool | `true` | Yes | `bmeCalibrationMode` | No effect (section 4.4) |
+| 15 | `bmeCalibrationMode` | bool | `true` | Yes | `bmeCalibrationMode` | No effect (section 4.4); since 0.1.0 no longer published as a client attribute |
 | 16 | `externalSensorsEnabled` | bool | `false` | Yes | `externalSensorsEnabled` (legacy: `e0Enabled`, `e1Enabled`, `hasTwoBME`) | |
 | 17 | `firmwareTitle` | ≤ 31 chars | `SENNSE` | — | — | Fixed by the firmware; stored values are ignored |
 | 18 | `firmwareVersion` | ≤ 15 chars | `0.0.2` | — | — | Fixed by the firmware; stored values are ignored |
@@ -645,6 +665,7 @@ python tools/sd/sd_report.py <folder> --not-sent      # also list the records th
 | 24 | `wifiEapUsername` | ≤ 64 chars | empty | Yes | — | Enterprise account (inner identity). Required for `peap`/`ttls`. |
 | 25 | `wifiEapIdentity` | ≤ 64 chars | empty | Yes | — | Enterprise outer (anonymous) identity; empty = username |
 | 26 | `sdLogEnabled` | bool | `true` | Yes | `sdLogEnabled` | Local history on the microSD card (since 0.0.18). When `false`, the card is never powered, nothing is written to it and `data_sdValid` is `false`. |
+| 27 | `sendChannelValues` | bool | `false` | — | `sendChannelValues` | Per-channel values in the JSON over Wi-Fi and Ethernet, never over LoRaWAN (since 0.1.0, section 7.2) |
 
 The optional RADIUS CA certificate is not part of `DeviceConfig`: it is stored as the PEM file `/wifi_ca.pem` on SPIFFS (at most 4096 bytes), set or removed from the portal or included in the SPIFFS image, and deleted by a factory reset.
 
@@ -662,7 +683,7 @@ Portal and attribute values are range-checked as shown. Since 0.0.7 the portal v
 `loadConfig()` reads `/config.json` from SPIFFS first:
 
 - The file is accepted if it is at most 3072 bytes, parses as JSON and contains `onboardingCompleted`. Missing keys take their defaults. An accepted file is used even if it is incomplete, for example the template. The NVS copy is then not consulted, and the portal opens.
-- If the accepted configuration is complete, it is also copied to NVS (namespace `device_config`, key `config`, binary `DeviceConfig`, schema key `cfgSchema` = 6).
+- If the accepted configuration is complete, it is also copied to NVS (namespace `device_config`, key `config`, binary `DeviceConfig`, schema key `cfgSchema` = 7 since 0.1.0, 6 before).
 - If the file is missing or not accepted, the NVS copy is used, and SPIFFS is rewritten from it. If neither is usable, the defaults apply.
 - `saveConfig()` writes both copies.
 - At boot, SPIFFS is mounted with formatting on failure, so a corrupted or missing file system is recreated empty.
@@ -671,14 +692,14 @@ The NVS copy is a binary image of the `DeviceConfig` structure. Any change to th
 
 ### 8.3 Compatibility with earlier configurations
 
-- **NVS.** Schema 1 (before external sensors; `hasTwoBME`), schema 2 (`e0Enabled`/`e1Enabled`) schema 3, schema 4 (before WPA2-Enterprise; Wi-Fi mode set to `psk`) and schema 5 (before `sdLogEnabled`, set to `true`) are migrated to schema 6 and saved. Other layouts are ignored, and the defaults apply.
+- **NVS.** Schema 1 (before external sensors; `hasTwoBME`), schema 2 (`e0Enabled`/`e1Enabled`) schema 3, schema 4 (before WPA2-Enterprise; Wi-Fi mode set to `psk`) schema 5 (before `sdLogEnabled`, set to `true`) and schema 6 (before `sendChannelValues`, set to `false`) are migrated to schema 7 and saved. Other layouts are ignored, and the defaults apply.
 - **SPIFFS.** Without `sdLogEnabled`, the microSD log is on. Without `wifiAuthMode`, Wi-Fi is WPA/WPA2-Personal. Without `externalSensorsEnabled`, the value is derived from `e0Enabled`/`e1Enabled`, or else from `hasTwoBME`, and the file is rewritten.
 - **Firmware identity.** `firmwareTitle` and `firmwareVersion` are always taken from the firmware's built-in defaults, whatever earlier configurations contain.
 
 ### 8.4 ThingsBoard attributes
 
-- **Shared attributes** are requested at the start of every ThingsBoard session (up to 5 s wait): `baseIntervalSeconds`, `dataSendEvery`, `bmeCalibrationMode`, `connectionPriority`, `externalSensorsEnabled`, `sdLogEnabled` (since 0.0.18), `e0Enabled`, `e1Enabled`, `hasTwoBME`, `loraEnabled`, `loraAppPort`, `loraDevEUI`, `loraAppEUI`, `loraAppKey`, `staticIP`, plus `fw_title` and `fw_version` (the firmware assigned for OTA). Values that differ from the running configuration are applied and saved immediately. Settings already used earlier in the cycle take effect at the next wake-up. `baseIntervalSeconds` is ignored: the interval is fixed at 300 s.
-- **Client attributes** are published in one JSON message, only when they changed since the last publication (CRC kept in RTC memory; after any boot that is not a deep-sleep wake-up they are published once): `nodeId` (`SENNSE-XXXX`, since 0.0.16), `macAddress` and `ipAddress` of the interface used, `connectionType`, `bmeCalibrationMode`, `connectionPriority`, `externalSensorsEnabled`, `sdLogEnabled` (since 0.0.18), `baseIntervalSeconds`, `dataSendEvery`, `loraEnabled`, `loraAppPort`, `loraDevEUI`, `loraAppEUI`, `staticIP`, `firmwareVersion`. `wifiRSSI` is sent at every Wi-Fi session. The LoRaWAN AppKey is not published. From 0.0.13 to 0.0.15, sessions that skipped Ethernet reported `connectionType = Ethernet` with MAC `00:00:00:00:00:00` and IP `0.0.0.0` (the transport was set only by an event handler registered with the Ethernet driver), and the console showed `esp_eth_ioctl(356): ethernet driver handle can't be null`; since 0.0.16 each transport attempt sets it. When no OTA check runs, the device reports `current_fw_title`, `current_fw_version` and, if it runs the assigned version, `fw_state = UPDATED` (once per assignment).
+- **Shared attributes** are requested at the start of every ThingsBoard session (up to 5 s wait): `baseIntervalSeconds`, `dataSendEvery`, `bmeCalibrationMode`, `connectionPriority`, `externalSensorsEnabled`, `sdLogEnabled` (since 0.0.18), `e0Enabled`, `e1Enabled`, `hasTwoBME`, `sendChannelValues` (since 0.1.0), `loraEnabled`, `loraAppPort`, `loraDevEUI`, `loraAppEUI`, `loraAppKey`, `staticIP`, plus `fw_title` and `fw_version` (the firmware assigned for OTA). Values that differ from the running configuration are applied and saved immediately. Settings already used earlier in the cycle take effect at the next wake-up. `baseIntervalSeconds` is ignored: the interval is fixed at 300 s.
+- **Client attributes** are published in one JSON message, only when they changed since the last publication (CRC kept in RTC memory; after any boot that is not a deep-sleep wake-up they are published once): `nodeId` (`SENNSE-XXXX`, since 0.0.16), `macAddress` and `ipAddress` of the interface used, `connectionType`, `bmeCalibrationMode`, `connectionPriority`, `externalSensorsEnabled`, `sdLogEnabled` (since 0.0.18), `baseIntervalSeconds`, `dataSendEvery`, `loraEnabled`, `loraAppPort`, `loraDevEUI`, `loraAppEUI`, `staticIP`, `firmwareVersion`; since 0.1.0 also `sendChannelValues`, `cfgCrc32` (CRC-32 of the canonical string `externalSensorsEnabled=…;baseIntervalSeconds=…;dataSendEvery=…;bsecConfigCrc32=<8 hex>`), `seqEpoch` (section 7.6), `sensorModules` (JSON array, one entry per port where a sensor answered since the last restart: `port`, `bme688` and `opt3004` as `present` or `not_responding`, `bme688Id` as 8 lowercase hex digits; an entry stays, marked `not_responding`, until the next restart) and `bsecVersion` (BSEC2 library version and configuration name), while `bmeCalibrationMode` is no longer published. `wifiRSSI` is sent at every Wi-Fi session. The LoRaWAN AppKey is not published. From 0.0.13 to 0.0.15, sessions that skipped Ethernet reported `connectionType = Ethernet` with MAC `00:00:00:00:00:00` and IP `0.0.0.0` (the transport was set only by an event handler registered with the Ethernet driver), and the console showed `esp_eth_ioctl(356): ethernet driver handle can't be null`; since 0.0.16 each transport attempt sets it. When no OTA check runs, the device reports `current_fw_title`, `current_fw_version` and, if it runs the assigned version, `fw_state = UPDATED` (once per assignment).
 
 ### 8.5 Firmware identity and version 0.0.2
 
@@ -783,7 +804,7 @@ A dedicated configuration-recovery build is not part of the distribution. The re
 
 | Procedure | Effect | Consequences |
 |---|---|---|
-| Factory reset (USER button, 5 s) | Erases the configuration, `/config.json` and the whole NVS partition; the portal opens at the next start | BSEC2 calibration states, queued samples, record counter and time reference are lost |
+| Factory reset (USER button, 5 s) | Erases the configuration, `/config.json` and the whole NVS partition; the portal opens at the next start | BSEC2 calibration states, queued samples, record counter and time reference are lost; a new `seqEpoch` is created |
 | `uploadfs` with the template | Replaces `/config.json`; the portal opens at the next start | NVS (queue, BSEC2 states, counter) is kept; all settings must be entered again |
 | `uploadfs` with a complete `config.json` | Applies that configuration directly at the next start | The file contains credentials and must be handled accordingly |
 | ThingsBoard shared attributes | Changes the parameters listed in section 8.4 | Requires a working ThingsBoard connection; Wi-Fi and ThingsBoard credentials cannot be changed this way |
