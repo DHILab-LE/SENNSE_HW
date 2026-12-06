@@ -62,6 +62,10 @@ struct DeviceConfig
     // Local history on the microSD card (schema 6). When false the card is
     // never powered and nothing is logged.
     bool sdLogEnabled;
+
+    // Per-channel values in the telemetry JSON (schema 7, record v2). Wi-Fi
+    // and Ethernet only, never in the LoRaWAN payload.
+    bool sendChannelValues;
 };
 
 // Optional CA certificate (PEM) used to validate the RADIUS server in

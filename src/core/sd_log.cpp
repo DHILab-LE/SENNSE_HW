@@ -10,6 +10,7 @@
 #include "phase_timing.h"
 #include "sd_card.h"
 #include "config.h"
+#include "data_buffer.h"
 #include "telemetry_record.h"
 
 namespace SdLog
@@ -17,7 +18,10 @@ namespace SdLog
 namespace
 {
 constexpr const char *LOG_DIRECTORY = "/sennse";
-constexpr const char *RECORDS_PREFIX = "records_";
+// Record v2 goes to new monthly files, so a file never mixes headers.
+// records_*.csv (v1, written up to 0.0.19) are kept and pruned like the others.
+constexpr const char *RECORDS_PREFIX = "records2_";
+constexpr const char *RECORDS_V1_PREFIX = "records_";
 constexpr const char *DELIVERY_PREFIX = "delivery_";
 constexpr const char *UNDATED = "undated";
 
@@ -35,7 +39,10 @@ constexpr const char RECORDS_HEADER[] =
     "data_batteryVoltage,data_batteryPresent,data_batterySOC,data_batteryRate,"
     "data_chargerState,data_externalPower,data_chargerFault,"
     "data_sdValid,data_sdPercentage,data_sdUsedKiloBytes,data_sdTotalKiloBytes,"
-    "data_recordVersion\r\n";
+    "data_recordVersion,ts_source,validity,co2_accuracy,bsec_stabilized,channels,cfg_hash,seq_epoch,"
+    "ch_int_temperature,ch_int_humidity,ch_int_pressure,ch_int_co2,ch_int_co2_accuracy,ch_int_brightness,"
+    "ch_e0_temperature,ch_e0_humidity,ch_e0_pressure,ch_e0_co2,ch_e0_co2_accuracy,ch_e0_brightness,"
+    "ch_e1_temperature,ch_e1_humidity,ch_e1_pressure,ch_e1_co2,ch_e1_co2_accuracy,ch_e1_brightness\r\n";
 
 constexpr const char DELIVERY_HEADER[] =
     "sequence,record_timestamp_utc,record_ts,event,transport,event_timestamp_utc,event_ts\r\n";
@@ -131,7 +138,7 @@ bool monthOfFile(const char *name, char *month)
 {
     const char *base = strrchr(name, '/');
     base = base != nullptr ? base + 1 : name;
-    const char *prefixes[] = {RECORDS_PREFIX, DELIVERY_PREFIX};
+    const char *prefixes[] = {RECORDS_PREFIX, RECORDS_V1_PREFIX, DELIVERY_PREFIX};
     for (const char *prefix : prefixes)
     {
         const size_t prefixLength = strlen(prefix);
@@ -192,6 +199,9 @@ void pruneIfNeeded(const char *currentMonth)
 
         char path[48];
         filePath(RECORDS_PREFIX, oldest, path, sizeof(path));
+        if (SD.exists(path))
+            SD.remove(path);
+        filePath(RECORDS_V1_PREFIX, oldest, path, sizeof(path));
         if (SD.exists(path))
             SD.remove(path);
         filePath(DELIVERY_PREFIX, oldest, path, sizeof(path));
@@ -276,40 +286,48 @@ bool logRecord(Data &data)
         const TelemetryRecord::Record r =
             TelemetryRecord::fromData(data, TelemetryRecord::Origin::Live);
 
+        using namespace TelemetryRecord;
+        const bool hasT = (r.validity & VALID_TEMPERATURE) != 0U;
+        const bool hasRh = (r.validity & VALID_HUMIDITY) != 0U;
+        const bool hasCo2 = (r.validity & VALID_CO2) != 0U;
+
+        // A field whose validity bit is clear stays empty (never written as 0).
         char iso[24], ts[24];
-        char temperature[16], humidity[16], dewPoint[16], pressure[16], brightness[16];
-        char batteryVoltage[16], soc[16], rate[16], sdPercent[16];
+        char temperature[16] = "", humidity[16] = "", dewPoint[16] = "", pressure[16] = "";
+        char co2[8] = "", brightness[16] = "";
+        char batteryVoltage[16] = "", soc[16] = "", rate[16] = "", sdPercent[16] = "";
         formatTime(r.timestampValid, r.timestampSeconds, iso, sizeof(iso), ts, sizeof(ts));
-        formatScaled(temperature, sizeof(temperature), r.temperatureCenti, 2U);
-        formatScaled(humidity, sizeof(humidity), r.humidityCenti, 2U);
-        formatScaled(dewPoint, sizeof(dewPoint), r.dewPointCenti, 2U);
-        formatScaled(pressure, sizeof(pressure), r.pressureDeci, 1U);
-        brightness[0] = '\0';
+        if (hasT)
+            formatScaled(temperature, sizeof(temperature), r.temperatureCenti, 2U);
+        if (hasRh)
+            formatScaled(humidity, sizeof(humidity), r.humidityCenti, 2U);
+        if (hasT && hasRh)
+            formatScaled(dewPoint, sizeof(dewPoint), r.dewPointCenti, 2U);
+        if (r.validity & VALID_PRESSURE)
+            formatScaled(pressure, sizeof(pressure), r.pressureDeci, 1U);
+        if (hasCo2)
+            snprintf(co2, sizeof(co2), "%u", static_cast<unsigned>(r.co2Ppm));
         if (r.brightnessValid)
             formatScaled(brightness, sizeof(brightness), static_cast<int32_t>(r.brightnessDeci), 1U);
-        batteryVoltage[0] = '\0';
-        soc[0] = '\0';
-        rate[0] = '\0';
-        if (data.fuelGaugeValid)
-        {
+        if (r.validity & VALID_BATTERY_VOLTAGE)
             formatScaled(batteryVoltage, sizeof(batteryVoltage), r.batteryMillivolts, 3U);
+        if (r.validity & VALID_BATTERY_SOC)
+        {
+            formatScaled(soc, sizeof(soc), r.stateOfChargeCenti, 2U);
             formatScaled(rate, sizeof(rate), r.chargeRateCenti, 2U);
         }
-        if (data.batterySocValid)
-            formatScaled(soc, sizeof(soc), r.stateOfChargeCenti, 2U);
 
         char chargerState[8] = "", externalPower[6] = "", chargerFault[6] = "";
-        if (data.chargerValid)
+        if (r.validity & VALID_CHARGER)
         {
             snprintf(chargerState, sizeof(chargerState), "%u", static_cast<unsigned>(r.chargerState));
             snprintf(externalPower, sizeof(externalPower), "%s", boolText(r.externalPower));
             snprintf(chargerFault, sizeof(chargerFault), "%s", boolText(r.chargerFault));
         }
 
-        const char *batteryPresent = data.fuelGaugeValid ? boolText(r.batteryPresent) : "";
+        const char *batteryPresent = (r.validity & VALID_FUEL_GAUGE) ? boolText(r.batteryPresent) : "";
 
         char sdUsed[16] = "", sdTotal[16] = "";
-        sdPercent[0] = '\0';
         if (r.sdValid)
         {
             formatScaled(sdPercent, sizeof(sdPercent), r.sdPercentCenti, 2U);
@@ -317,17 +335,52 @@ bool logRecord(Data &data)
             snprintf(sdTotal, sizeof(sdTotal), "%lu", static_cast<unsigned long>(r.sdTotalKiB));
         }
 
-        char line[384];
+        char co2Accuracy[4] = "", bsecStabilized[6] = "";
+        if (hasCo2)
+        {
+            snprintf(co2Accuracy, sizeof(co2Accuracy), "%u", static_cast<unsigned>(r.co2Accuracy));
+            snprintf(bsecStabilized, sizeof(bsecStabilized), "%s", boolText(r.bsecStabilized));
+        }
+
+        // Raw inputs of every average: empty when the channel is absent or invalid.
+        char channels[3][160];
+        for (uint8_t i = 0U; i < 3U; ++i)
+        {
+            const ChannelValues &c = r.channel[i];
+            char t[16] = "", h[16] = "", p[16] = "", c2[8] = "", acc[4] = "", lux[16] = "";
+            if (c.bmeValid)
+            {
+                formatScaled(t, sizeof(t), c.temperatureCenti, 2U);
+                formatScaled(h, sizeof(h), c.humidityCenti, 2U);
+                formatScaled(p, sizeof(p), c.pressureDeci, 1U);
+                snprintf(c2, sizeof(c2), "%u", static_cast<unsigned>(c.co2Ppm));
+                snprintf(acc, sizeof(acc), "%u", static_cast<unsigned>(c.co2Accuracy));
+            }
+            if (c.lightValid)
+                formatScaled(lux, sizeof(lux), static_cast<int32_t>(c.brightnessDeci), 1U);
+            snprintf(channels[i], sizeof(channels[i]), "%s,%s,%s,%s,%s,%s", t, h, p, c2, acc, lux);
+        }
+
+        // data_environmentalValid is kept for sd_report.py: any of validity bits 0-3.
+        const bool environmentalValid =
+            (r.validity & (VALID_TEMPERATURE | VALID_HUMIDITY | VALID_PRESSURE | VALID_CO2)) != 0U;
+
+        char line[768];
         const int length = snprintf(
             line, sizeof(line),
-            "%lu,%s,%s,%s,%s,%s,%s,%s,%u,%s,%s,%s,%s,%s,%s,%u,%s,%s,%s,%s,%s,%s,%u\r\n",
-            static_cast<unsigned long>(data.sequence), iso, ts, boolText(data.environmentalValid),
-            temperature, humidity, dewPoint, pressure, static_cast<unsigned>(r.co2Ppm),
+            "%lu,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%u,"
+            "%s,%u,%s,%s,%u,%04x,%08lx,%s,%s,%s\r\n",
+            static_cast<unsigned long>(data.sequence), iso, ts, boolText(environmentalValid),
+            temperature, humidity, dewPoint, pressure, co2,
             boolText(r.brightnessValid), brightness,
             batteryVoltage, batteryPresent, soc, rate,
             chargerState, externalPower, chargerFault,
             boolText(r.sdValid), sdPercent, sdUsed, sdTotal,
-            static_cast<unsigned>(TelemetryRecord::FORMAT_VERSION));
+            static_cast<unsigned>(FORMAT_VERSION),
+            timeSourceText(r.timeSource), static_cast<unsigned>(r.validity),
+            co2Accuracy, bsecStabilized, static_cast<unsigned>(r.channels),
+            static_cast<unsigned>(r.cfgHash), static_cast<unsigned long>(recordSequenceEpoch()),
+            channels[0], channels[1], channels[2]);
 
         char path[48];
         filePath(RECORDS_PREFIX, month, path, sizeof(path));

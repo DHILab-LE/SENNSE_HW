@@ -36,6 +36,15 @@ bool sendTelemetryRecord(const Data& data, TelemetryRecord::Origin origin,
  */
 uint32_t nextRecordSequence();
 
+/**
+ * @brief Random identifier of the current life of the sequence counter (seqEpoch).
+ *
+ * Created with the counter and again after a factory reset, which erases it;
+ * (nodeId, seqEpoch, sequence) identifies a record uniquely. 0 when it
+ * cannot be stored.
+ */
+uint32_t recordSequenceEpoch();
+
 bool getBufferedReading(uint32_t index, Data& data, int64_t& timestamp);
 void removeBufferedReadings(uint32_t removeCount);
 

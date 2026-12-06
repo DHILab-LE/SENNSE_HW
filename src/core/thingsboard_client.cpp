@@ -21,7 +21,11 @@ bool createThingsBoardClient(uint32_t maxMessageSize)
 {
     if (tb != nullptr)
         return true;
-    tb = new ThingsBoardClient(mqttClient, maxMessageSize, maxMessageSize,
+    // A record v2 with per-channel values (about 1 KB with two channels) and
+    // the v2 client attributes need more than the 1024-byte default.
+    constexpr uint32_t MIN_MQTT_BUFFER = 1536U;
+    const uint32_t bufferSize = maxMessageSize < MIN_MQTT_BUFFER ? MIN_MQTT_BUFFER : maxMessageSize;
+    tb = new ThingsBoardClient(mqttClient, bufferSize, bufferSize,
                                Default_Max_Stack_Size, apis);
     return tb != nullptr;
 }

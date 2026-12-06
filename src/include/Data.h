@@ -18,6 +18,18 @@ struct SensorChannelData
     float dewPoint = 0.0f;
     float co2Equivalent = 0.0f;
     float brightness = 0.0f;
+    /// BSEC2 accuracy of the CO2-equivalent output, 0 (uncalibrated) to 3.
+    uint8_t co2Accuracy = 0U;
+    /// BSEC2 stabilization status output equal to 1.
+    bool bsecStabilized = false;
+};
+
+/// Origin of a record's timestamp (record v2, data_tsSource).
+enum TimeSource : uint8_t
+{
+    TIME_SOURCE_NONE = 0U,    ///< No trusted clock.
+    TIME_SOURCE_NTP = 1U,     ///< Clock synchronized by NTP in this power-up chain.
+    TIME_SOURCE_NETWORK = 2U  ///< Clock set by LoRaWAN DeviceTimeReq.
 };
 
 /**
@@ -35,6 +47,10 @@ struct Data
     uint32_t sequence = 0;
     uint64_t timestampMs = 0;
     bool timestampValid = false;
+    /// TimeSource of timestampMs; TIME_SOURCE_NONE when timestampValid is false.
+    uint8_t timeSource = TIME_SOURCE_NONE;
+    /// Low 16 bits of the configuration CRC-32 active at acquisition (0 = unknown).
+    uint16_t cfgHash = 0U;
 
     /// At least one valid BME688: temperature, humidity, pressure, CO2 and dew point are valid.
     bool environmentalValid;

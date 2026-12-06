@@ -6,7 +6,22 @@ Source history in git: the initial commit is 0.0.2 with WPA2-Enterprise support.
 
 Builds that were never releases: `0.0.9-wrap` (clock test), `phase-0.0.14` and `phase-0.0.15` (phase timing measurements), `m-0.0.18` (one-off migration of the four installed nodes to the production server; not kept, because it contained device tokens).
 
-## Unreleased
+## 0.1.0 (in test, not released)
+
+Telemetry record version 2 (specification `docs/specs/telemetry-record-v2.md` in SENNSE_2.0). Every existing key keeps its meaning and unit.
+
+- Record v2: `data_seq`, `data_tsSource` (`ntp`, `network`, `none`), `data_validity` (validity and saturation bits per quantity), `data_co2Accuracy` and `data_bsecStabilized` (BSEC2, minimum and all over the contributing channels), `data_channels` (channels in the averages), `data_cfgHash`.
+- A value whose validity bit is clear is omitted from the JSON instead of being sent as 0 (environmental values, battery voltage, state of charge and rate, charger fields; `data_batteryPresent` only when the fuel gauge was read).
+- Samples without a valid environmental reading are queued and sent on every transport, with battery, charger and microSD values.
+- LoRaWAN payload version 2, 45 bytes: the 36 bytes of version 1, then sequence, validity, status and configuration hash. When the frame does not fit the data rate with the MAC answers in FOpts, the record is sent in the version 1 layout. Decoder `tools/lorawan/sennse_codec.js` 2.0.0 reads both versions; it must be deployed to the network server before the first 0.1.0 node.
+- LoRaWAN `DeviceTimeReq` for nodes without NTP (after the join, then once a day): the clock is set from the network time (`data_tsSource = network`). Answered by the RAK7268V2 built-in network server in the test (clock within a few seconds of UTC); ChirpStack also answers it.
+- New client attributes: `cfgCrc32`, `seqEpoch` (random identifier of the sequence counter, new after a factory reset), `sensorModules` (modules detected on each port, with the BME688 unique ID), `bsecVersion`. `bmeCalibrationMode` is no longer published; it is still read and has no effect.
+- New shared attribute `sendChannelValues` (default false, configuration schema 7): per-channel values `data_ch_<int|e0|e1>_<quantity>` in the JSON over Wi-Fi and Ethernet, never over LoRaWAN. MQTT buffer at least 1536 bytes.
+- BSEC2 state bound to the BME688 that produced it: its unique ID is stored with the state (`bmeId`), and a state saved by another sensor on the port is discarded. States saved by earlier firmware are restored once and then tagged.
+- NVS queue schema 6 (BSEC2 accuracy and stabilization per channel, time source, configuration hash); schema 5 records are converted on read.
+- microSD: records go to `records2_YYYY-MM.csv` with the provenance and per-channel columns; invalid fields are left empty. `tools/sd/sd_report.py` reads both file families.
+
+LoRaWAN fixes (tested on one node with a RAK7268V2 gateway):
 
 - LoRaWAN: the node transmits with LoRa modulation only. The FSK data rate (DR7) is removed from every channel after the join, after each downlink and before each uplink, so a network server cannot move the node to FSK, where LMIC never completed the TX/RX cycle.
 - LoRaWAN: an uplink is attempted only when LMIC has nothing of its own pending (join, TX/RX, queued data or MAC answers), instead of failing with `TX_BUSY`.

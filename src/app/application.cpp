@@ -16,6 +16,7 @@
 #include "sd_card.h"
 #include "sd_log.h"
 #include "phase_timing.h"
+#include "provenance.h"
 #include "sensors.h"
 #include "serial_log.h"
 #include "thingsboard_client.h"
@@ -211,6 +212,8 @@ Data acquireSample()
     sample.sequence = nextRecordSequence();
     sample.timestampMs = timestampMs;
     sample.timestampValid = timestampValid;
+    sample.timeSource = timestampValid ? systemTimeSource() : TIME_SOURCE_NONE;
+    sample.cfgHash = Provenance::configHash();
     return sample;
 }
 
@@ -222,24 +225,12 @@ void processSample(const Data &sample)
     // Every acquisition is kept on the microSD card, transmitted or not.
     SdLog::logRecord(record);
 
+    // Record v2: a sample without a valid environmental reading is queued
+    // and sent like the others, with its environmental values omitted.
+    // Battery, charger and microSD values are still valid, and the server
+    // can tell a failed sensor from a node that is offline.
     if (!record.environmentalValid)
-    {
-        // An invalid sample is neither stored nor sent. The session still
-        // runs at the transmission interval, with or without buffered
-        // samples: it is also the only way for a node whose sensor fails to
-        // receive shared attributes and an OTA update.
-        Serial.println("[NETWORK] Environmental sample invalid; logged on the microSD card only");
-        if (cycleTick >= transmissionEvery())
-        {
-            Serial.printf("[NETWORK] Session without the current sample (%u buffered)\n",
-                          static_cast<unsigned>(getBufferCount()));
-            if (Transmission::sendWithFallback(record, false, false))
-                cycleTick = 0;
-            else
-                Serial.println("[NETWORK] Session failed; buffered samples remain pending");
-        }
-        return;
-    }
+        Serial.println("[RECORD] Environmental values invalid; sample sent without them");
 
     PHASE_BEGIN(QueueWrite);
     const bool sampleBuffered = bufferCurrentReading(record);

@@ -11,7 +11,10 @@
 #include <rom/crc.h>
 
 #include "config.h"
+#include "data_buffer.h"
 #include "network.h"
+#include "provenance.h"
+#include "sensors.h"
 #include "thingsboard_client.h"
 
 
@@ -69,6 +72,19 @@ void processSharedAttributes(JsonObjectConst const &data)
         }
     }
 
+    if (data.containsKey("sendChannelValues"))
+    {
+        const bool value = data["sendChannelValues"].as<bool>();
+        if (value != deviceConfig.sendChannelValues)
+        {
+            Serial.printf("  sendChannelValues: %s -> %s\n",
+                          deviceConfig.sendChannelValues ? "true" : "false", value ? "true" : "false");
+            deviceConfig.sendChannelValues = value;
+            configChanged = true;
+        }
+    }
+
+    // Read and stored for compatibility; it has no effect (dropped in a later release).
     if (data.containsKey("bmeCalibrationMode")) {
         bool val = data["bmeCalibrationMode"].as<bool>();
         if (val != deviceConfig.bmeCalibrationMode) {
@@ -217,16 +233,27 @@ void publishConfigAttributes()
     forgetPublishedStateAfterColdBoot();
 
     // One message instead of one per key. The LoRa AppKey is a secret and is
-    // not published.
-    StaticJsonDocument<768> doc;
+    // not published. bmeCalibrationMode has no effect and is not published.
+    StaticJsonDocument<1536> doc;
     doc["nodeId"] = nodeIdentifier();
     doc["macAddress"] = getNetworkMAC();
     doc["connectionType"] = getConnectionTypeString();
     doc["ipAddress"] = getNetworkIP();
-    doc["bmeCalibrationMode"] = deviceConfig.bmeCalibrationMode;
     doc["connectionPriority"] = deviceConfig.connectionPriority;
     doc["externalSensorsEnabled"] = deviceConfig.externalSensorsEnabled;
     doc["sdLogEnabled"] = deviceConfig.sdLogEnabled;
+    doc["sendChannelValues"] = deviceConfig.sendChannelValues;
+
+    // Record v2 provenance (identity and configuration of the measurements).
+    char hex[9];
+    snprintf(hex, sizeof(hex), "%08lx", static_cast<unsigned long>(Provenance::configCrc32()));
+    doc["cfgCrc32"] = hex; // copied: non-const char array
+    snprintf(hex, sizeof(hex), "%08lx", static_cast<unsigned long>(recordSequenceEpoch()));
+    doc["seqEpoch"] = hex;
+    char modules[384];
+    if (Provenance::sensorModulesJson(modules, sizeof(modules)) > 0U)
+        doc["sensorModules"] = serialized(modules);
+    doc["bsecVersion"] = bsecVersionText();
     doc["baseIntervalSeconds"] = deviceConfig.baseIntervalSeconds;
     doc["dataSendEvery"] = deviceConfig.dataSendEvery;
     doc["loraEnabled"] = deviceConfig.loraEnabled;
@@ -235,7 +262,7 @@ void publishConfigAttributes()
     doc["loraAppEUI"] = deviceConfig.loraAppEUI;
     doc["staticIP"] = deviceConfig.staticIP.toString();
     doc["firmwareVersion"] = deviceConfig.firmwareVersion;
-    char json[768];
+    char json[1280];
     const size_t length = serializeJson(doc, json, sizeof(json));
     const uint32_t crc = crc32_le(0U, reinterpret_cast<const uint8_t *>(json), length);
 
@@ -311,6 +338,7 @@ void syncSharedAttributes()
         "connectionPriority",
         "externalSensorsEnabled",
         "sdLogEnabled",
+        "sendChannelValues",
         "e0Enabled",
         "e1Enabled",
         "hasTwoBME",

@@ -7,6 +7,7 @@
 #include <Arduino_MQTT_Client.h>
 #include <ThingsBoard.h>
 #include <string.h>
+#include "config.h"
 #include "logging.h"
 #include "preferences_utils.h"
 #include "data_buffer_record.h"
@@ -58,12 +59,46 @@ RTC_DATA_ATTR uint32_t cycleTick = 0;
 
 static constexpr const char* RECORD_SEQUENCE_NAMESPACE = "record_seq";
 static constexpr const char* RECORD_SEQUENCE_KEY = "next";
+static constexpr const char* RECORD_SEQUENCE_EPOCH_KEY = "epoch";
+static uint32_t sequenceEpoch = 0U; // cached after the first read in this boot
+
+// A random epoch identifies one life of the counter: a factory reset erases
+// the namespace, so the counter restarts at 1 with a new epoch. Firmware
+// before record v2 had no epoch; one is created at the first acquisition.
+static uint32_t ensureSequenceEpoch(Preferences &prefs)
+{
+    uint32_t epoch = prefs.getUInt(RECORD_SEQUENCE_EPOCH_KEY, 0U);
+    if (epoch == 0U)
+    {
+        do
+            epoch = esp_random();
+        while (epoch == 0U);
+        if (prefs.putUInt(RECORD_SEQUENCE_EPOCH_KEY, epoch) != sizeof(uint32_t))
+            return 0U;
+        Serial.printf("[RECORD] New sequence epoch %08lX\n", static_cast<unsigned long>(epoch));
+    }
+    sequenceEpoch = epoch;
+    return epoch;
+}
+
+uint32_t recordSequenceEpoch()
+{
+    if (sequenceEpoch != 0U)
+        return sequenceEpoch;
+    Preferences prefs;
+    if (!prefs.begin(RECORD_SEQUENCE_NAMESPACE, false))
+        return 0U;
+    const uint32_t epoch = ensureSequenceEpoch(prefs);
+    prefs.end();
+    return epoch;
+}
 
 uint32_t nextRecordSequence()
 {
     Preferences prefs;
     if (!prefs.begin(RECORD_SEQUENCE_NAMESPACE, false))
         return 0U;
+    ensureSequenceEpoch(prefs);
     uint32_t sequence = prefs.getUInt(RECORD_SEQUENCE_KEY, 1U);
     if (sequence == 0U)
         sequence = 1U; // 0 is reserved for "unknown".
@@ -141,9 +176,10 @@ static bool ensureBufferSchema()
     if (action == DataBufferRecord::SchemaAction::PRESERVE)
     {
         // Older readable schema: keep the backlog, records are converted when
-        // read. Binary records present now were left by this firmware before
-        // an older one ran (which writes JSON only): they are stale.
-        if (!removeBinaryRecords(prefs))
+        // read. Under a JSON schema (2-4), binary records present now were
+        // left by a newer firmware before an older one ran (which writes JSON
+        // only): they are stale. Schema 5 binary records are read as they are.
+        if (storedVersion < DataBufferRecord::BINARY_SCHEMA_VERSION_V5 && !removeBinaryRecords(prefs))
         {
             prefs.end();
             SENNSE_DEBUG_PRINTLN("[BUFFER][ERROR] Could not remove stale binary records");
@@ -358,16 +394,29 @@ bool sendTelemetryRecord(const Data& data, TelemetryRecord::Origin origin,
     const TelemetryRecord::Record record = TelemetryRecord::fromData(data, origin);
     static char jsonBuffer[TelemetryRecord::JSON_TEXT_CAPACITY];
     size_t jsonLength = 0U;
-    if (!TelemetryRecord::serializeJson(record, transport, jsonBuffer, sizeof(jsonBuffer), jsonLength))
+    // MQTT fixed header (up to 5 bytes) + topic length field and topic.
+    constexpr size_t TELEMETRY_TOPIC_LENGTH = sizeof("v1/devices/me/telemetry") - 1U;
+    constexpr size_t MQTT_OVERHEAD = 5U + 2U + TELEMETRY_TOPIC_LENGTH;
+    const size_t sendBufferSize = mqttClient.get_send_buffer_size();
+
+    // Per-channel values are optional: without room in the MQTT buffer the
+    // record is sent without them.
+    bool serialized = false;
+    if (deviceConfig.sendChannelValues)
+    {
+        serialized = TelemetryRecord::serializeJson(record, transport, true, jsonBuffer,
+                                                    sizeof(jsonBuffer), jsonLength) &&
+                     jsonLength + MQTT_OVERHEAD <= sendBufferSize;
+        if (!serialized)
+            Serial.println("[TB] Per-channel values left out: record larger than the MQTT buffer");
+    }
+    if (!serialized &&
+        !TelemetryRecord::serializeJson(record, transport, false, jsonBuffer, sizeof(jsonBuffer), jsonLength))
     {
         SENNSE_DEBUG_PRINTLN("[TB] ERROR: telemetry record serialization failed");
         return false;
     }
 
-    // MQTT fixed header (up to 5 bytes) + topic length field and topic.
-    constexpr size_t TELEMETRY_TOPIC_LENGTH = sizeof("v1/devices/me/telemetry") - 1U;
-    constexpr size_t MQTT_OVERHEAD = 5U + 2U + TELEMETRY_TOPIC_LENGTH;
-    const size_t sendBufferSize = mqttClient.get_send_buffer_size();
     if (jsonLength + MQTT_OVERHEAD > sendBufferSize)
     {
         SENNSE_DEBUG_PRINTF("[TB] ERROR: telemetry needs %u bytes; MQTT buffer is %u bytes\n",

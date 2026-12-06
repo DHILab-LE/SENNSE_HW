@@ -253,14 +253,18 @@ void scanAfterNoApFound()
 // answer usually takes more than the 3 s of a normal session.
 RTC_DATA_ATTR static bool systemTimeSynced = false;
 RTC_DATA_ATTR static time_t lastTimeSyncSec = 0;
+RTC_DATA_ATTR static uint8_t systemTimeSourceValue = TIME_SOURCE_NONE;
 static volatile bool sntpAnswered = false;
 static uint32_t sntpRequestMs = 0;
 constexpr time_t TIME_RESYNC_PERIOD_S = 6 * 3600;
+// LoRaWAN-only nodes ask the network for the time once a day (record v2, §5.3).
+constexpr time_t NETWORK_TIME_PERIOD_S = 24 * 3600;
 
 static void onSntpSync(struct timeval *tv)
 {
     lastTimeSyncSec = tv != nullptr ? tv->tv_sec : time(nullptr);
     systemTimeSynced = true;
+    systemTimeSourceValue = TIME_SOURCE_NTP;
     sntpAnswered = true;
 }
 
@@ -315,7 +319,10 @@ void beginTimeSync()
 {
     const esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
     if (cause != ESP_SLEEP_WAKEUP_TIMER && cause != ESP_SLEEP_WAKEUP_EXT0)
+    {
         systemTimeSynced = false;
+        systemTimeSourceValue = TIME_SOURCE_NONE;
+    }
     sntp_set_time_sync_notification_cb(onSntpSync);
     configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
 }
@@ -323,6 +330,38 @@ void beginTimeSync()
 bool isSystemTimeSynced()
 {
     return systemTimeSynced;
+}
+
+uint8_t systemTimeSource()
+{
+    return systemTimeSynced ? systemTimeSourceValue : TIME_SOURCE_NONE;
+}
+
+void setSystemTimeFromNetwork(time_t utcSeconds, uint32_t microseconds)
+{
+    struct timeval tv{};
+    tv.tv_sec = utcSeconds;
+    tv.tv_usec = static_cast<suseconds_t>(microseconds % 1000000U);
+    if (settimeofday(&tv, nullptr) != 0)
+        return;
+    lastTimeSyncSec = utcSeconds;
+    systemTimeSynced = true;
+    systemTimeSourceValue = TIME_SOURCE_NETWORK;
+    struct tm utc{};
+    gmtime_r(&utcSeconds, &utc);
+    char text[24];
+    strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%SZ", &utc);
+    Serial.printf("[TIME] Clock set by the LoRaWAN network (DeviceTimeReq): %s\n", text);
+}
+
+bool networkTimeWanted()
+{
+    if (!systemTimeSynced)
+        return true;
+    if (systemTimeSourceValue != TIME_SOURCE_NETWORK)
+        return false;
+    const time_t now = time(nullptr);
+    return now < lastTimeSyncSec || now - lastTimeSyncSec >= NETWORK_TIME_PERIOD_S;
 }
 
 void requestTimeSync()

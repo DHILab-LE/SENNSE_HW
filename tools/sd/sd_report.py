@@ -6,8 +6,13 @@ Reads the log files written by the firmware in the /sennse folder of the
 microSD card and reports, for every acquisition, whether it reached the
 server.
 
-    records_YYYY-MM.csv   one line per acquisition (all of them)
+    records2_YYYY-MM.csv  one line per acquisition, record version 2 (firmware 0.1.0
+                          and later): the v1 columns, then provenance and
+                          per-channel columns
+    records_YYYY-MM.csv   one line per acquisition, record version 1 (up to 0.0.19)
     delivery_YYYY-MM.csv  one line per delivery event (SENT / DISCARDED)
+
+Both record families are read; the output CSV has the columns of both.
 
 A record is:
     SENT       when at least one SENT event exists for its sequence number;
@@ -57,10 +62,10 @@ def main():
     parser.add_argument("--not-sent", action="store_true", help="list the records not delivered")
     args = parser.parse_args()
 
-    records = read_csv_files(args.folder, "records_")
+    records = read_csv_files(args.folder, "records_") + read_csv_files(args.folder, "records2_")
     events = read_csv_files(args.folder, "delivery_")
     if not records:
-        print("No records_*.csv file found in", args.folder)
+        print("No records_*.csv or records2_*.csv file found in", args.folder)
         return 1
 
     sent = {}
@@ -116,7 +121,12 @@ def main():
                                           record["_file"]))
 
     if args.output:
-        fields = [name for name in records[0].keys() if name != "_file"]
+        # Union of the v1 and v2 columns, in the order they first appear.
+        fields = []
+        for record in records:
+            for name in record.keys():
+                if name != "_file" and name not in fields:
+                    fields.append(name)
         with open(args.output, "w", newline="", encoding="utf-8") as handle:
             writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
             writer.writeheader()
