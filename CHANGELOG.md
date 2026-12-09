@@ -19,6 +19,7 @@ Telemetry record version 2 (specification `docs/specs/telemetry-record-v2.md` in
 - New shared attribute `sendChannelValues` (default false, configuration schema 7): per-channel values `data_ch_<int|e0|e1>_<quantity>` in the JSON over Wi-Fi and Ethernet, never over LoRaWAN. MQTT buffer at least 1536 bytes.
 - BSEC2 state bound to the BME688 that produced it: its unique ID is stored with the state (`bmeId`), and a state saved by another sensor on the port is discarded. States saved by earlier firmware are restored once and then tagged.
 - NVS queue schema 6 (BSEC2 accuracy and stabilization per channel, time source, configuration hash); schema 5 records are converted on read.
+- Wi-Fi: without a cached access point the node scans every channel and joins the strongest access point of the network, instead of the first one found in channel order. With several access points of the same network a node could join a distant one (-78 dBm instead of -63 dBm) and fail to transmit for long periods (about 50 minutes on one node).
 - microSD: records go to `records2_YYYY-MM.csv` with the provenance and per-channel columns; invalid fields are left empty. `tools/sd/sd_report.py` reads both file families.
 
 LoRaWAN fixes (tested on one node with a RAK7268V2 gateway):
