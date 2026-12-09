@@ -124,6 +124,12 @@ bool beginWiFiStation()
         Serial.printf("[WIFI] Fast reconnect: channel %u, BSSID %02X:%02X:%02X:%02X:%02X:%02X\n",
                       static_cast<unsigned>(channel), bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
 
+    // Without a cached AP, scan every channel and join the strongest AP of the
+    // network. The driver default (fast scan) joins the first AP found in
+    // channel order, which can be a distant one (repeated AUTH_EXPIRE).
+    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+
     if (!isWifiEnterprise())
     {
         // Clear any enterprise state left in the driver by a previous attempt.
