@@ -269,7 +269,7 @@ const DeviceConfig DEFAULT_CONFIG = {
 
     // Firmware defaults
     "SENNSE", // firmwareTitle
-    "0.1.0", // firmwareVersion
+    "0.1.1", // firmwareVersion
     12,      // firmwareFailureRetries
     4096,    // firmwarePacketSize
 

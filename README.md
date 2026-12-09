@@ -142,7 +142,7 @@ At every wake-up the console prints the wake cause, the node identifier and the 
 ```text
 [BOOT] Wake cause: POWER_ON_OR_RESET
 ========================================
-SENNSE CNR | SENNSE-3734 | Firmware 0.1.0
+SENNSE CNR | SENNSE-3734 | Firmware 0.1.1
 ========================================
 [BOOT] Configuration: OK
 ```
@@ -239,7 +239,7 @@ These values apply when nothing is stored and are identical to `data/config.json
 | `staticIP` | `0.0.0.0` (DHCP) | `bmeCalibrationMode` | `true` (no effect) |
 | `thingsBoardToken` | empty | `externalSensorsEnabled` | `false` |
 | `thingsBoardServer` | empty | `firmwareTitle` | `SENNSE` (fixed by the firmware) |
-| `thingsBoardPort` | `1884` | `firmwareVersion` | `0.1.0` (fixed by the firmware) |
+| `thingsBoardPort` | `1884` | `firmwareVersion` | `0.1.1` (fixed by the firmware) |
 | `maxMessageSize` | `1024` | `firmwareFailureRetries` | `12` |
 | `loraEnabled` | `false` | `firmwarePacketSize` | `4096` |
 | `loraDevEUI` | empty | `baseIntervalSeconds` | `300` (fixed) |
