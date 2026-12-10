@@ -6,7 +6,9 @@ Source history in git: the initial commit is 0.0.2 with WPA2-Enterprise support.
 
 Builds that were never releases: `0.0.9-wrap` (clock test), `phase-0.0.14` and `phase-0.0.15` (phase timing measurements), `m-0.0.18` (one-off migration of the four installed nodes to the production server; not kept, because it contained device tokens).
 
-## 0.1.2 (in development)
+## 0.1.2 (2026-12-10, pre-release)
+
+Pre-release: configuration over USB was tested on a second-generation board only; it becomes a release after a test on a third-generation node. Release assets per board (gen3, gen2, gen25): application, bootloader, partition table, `boot_app0.bin` and `SHA256SUMS`.
 
 - Second-generation boards (AZ-Delivery ESP32 DevKit, Wi-Fi only), new PlatformIO environments with their own firmware titles and node names:
   - `esp32_gen2` (title `SENNSE-GEN2`, node `SENNSE_G2-XXXX`): AHT2x for temperature and humidity (DHT22 as fallback), ENS160 equivalent CO2 (its validity flag mapped to `data_co2Accuracy`), BH1750 illuminance; no pressure sensor, so `data_pressure` is never sent.
