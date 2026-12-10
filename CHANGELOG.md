@@ -6,6 +6,10 @@ Source history in git: the initial commit is 0.0.2 with WPA2-Enterprise support.
 
 Builds that were never releases: `0.0.9-wrap` (clock test), `phase-0.0.14` and `phase-0.0.15` (phase timing measurements), `m-0.0.18` (one-off migration of the four installed nodes to the production server; not kept, because it contained device tokens).
 
+## 0.1.2 (in development)
+
+- Configuration over USB: after a power-on or reset the node listens for 2 seconds on the serial port; a host can read its identity and write its complete configuration, without the setup portal (protocol in `docs/specs/serial-provisioning.md`, host tool `tools/provision_serial.py`). Prepares programming a node from the SENNSE platform in the browser.
+
 ## 0.1.1 (2026-12-10)
 
 Includes every change of 0.1.0 below. Deployed by OTA on the four installed nodes on 2026-12-09. Decoder `tools/lorawan/sennse_codec.js` 2.0.0 must be installed on the LoRaWAN network server before the first node sends payload version 2.

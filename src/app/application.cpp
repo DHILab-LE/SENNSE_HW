@@ -16,6 +16,7 @@
 #include "sd_card.h"
 #include "sd_log.h"
 #include "phase_timing.h"
+#include "provisioning.h"
 #include "provenance.h"
 #include "sensors.h"
 #include "serial_log.h"
@@ -68,6 +69,8 @@ void beginConsole()
 #if defined(SENNSE_PHASE_TIMING)
     // Timing builds initialize the console after the measured cycle.
 #else
+    // Room for one serial provisioning request (docs/specs/serial-provisioning.md).
+    Serial.setRxBufferSize(8192);
     Serial.begin(SERIAL_BAUD);
 #endif
     Serial.printf("[BOOT] Wake cause: %s\n", wakeCauseName(esp_sleep_get_wakeup_cause()));
@@ -323,6 +326,8 @@ void setup()
     PHASE_BEGIN(ConfigLoad);
     const bool configured = loadConfiguration();
     PHASE_END(ConfigLoad);
+    // A host on the USB port can write the configuration now (start-up only).
+    Provisioning::serviceAtBoot(configured);
     if (!configured)
         runOnboarding();
 #endif
