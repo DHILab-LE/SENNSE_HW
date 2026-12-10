@@ -104,4 +104,16 @@ bool isConfigValid();
 /** Node identifier "SENNSE-XXXX" from the last two bytes of the Wi-Fi station MAC (the setup portal network name). */
 const char *nodeIdentifier();
 
+/** Prefix and buffer size of nodeIdentifier(): second-generation boards are "SENNSE_G2-XXXX". */
+#if defined(SENNSE_BOARD_GEN25)
+#define SENNSE_NODE_ID_PREFIX "SENNSE_G25-"
+constexpr size_t NODE_ID_CAPACITY = 16U;
+#elif defined(SENNSE_BOARD_GEN2)
+#define SENNSE_NODE_ID_PREFIX "SENNSE_G2-"
+constexpr size_t NODE_ID_CAPACITY = 16U;
+#else
+#define SENNSE_NODE_ID_PREFIX "SENNSE-"
+constexpr size_t NODE_ID_CAPACITY = 12U;
+#endif
+
 #endif // CONFIG_H

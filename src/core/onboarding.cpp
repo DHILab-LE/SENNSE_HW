@@ -45,7 +45,7 @@ constexpr uint8_t MAX_LISTED_NETWORKS = 8;
 WebServer webServer(80);
 DNSServer dnsServer;
 bool onboardingActive = false;
-char nodeId[12] = "SENNSE";
+char nodeId[NODE_ID_CAPACITY] = "SENNSE";
 uint32_t lastActivityMs = 0;
 uint32_t restartAtMs = 0;
 // Status LED while the portal runs: magenta blinking once a second, steady

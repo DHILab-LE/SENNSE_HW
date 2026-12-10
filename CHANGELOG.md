@@ -8,6 +8,11 @@ Builds that were never releases: `0.0.9-wrap` (clock test), `phase-0.0.14` and `
 
 ## 0.1.2 (in development)
 
+- Second-generation boards (AZ-Delivery ESP32 DevKit, Wi-Fi only), new PlatformIO environments with their own firmware titles and node names:
+  - `esp32_gen2` (title `SENNSE-GEN2`, node `SENNSE_G2-XXXX`): AHT2x for temperature and humidity (DHT22 as fallback), ENS160 equivalent CO2 (its validity flag mapped to `data_co2Accuracy`), BH1750 illuminance; no pressure sensor, so `data_pressure` is never sent.
+  - `esp32_gen25` (title `SENNSE-GEN25`, node `SENNSE_G25-XXXX`): DHT22 only and a 128x160 ST7735 TFT with a minimal driver (no graphics library); the screen keeps the last measurement during deep sleep.
+  - No Ethernet, LoRaWAN, battery or microSD; `sensorModules` reports the board and its sensors. The third-generation image is unchanged by these environments.
+- Console: the battery line was printed twice when neither the fuel gauge nor the charger answered.
 - Configuration over USB: after a power-on or reset the node listens for 2 seconds on the serial port; a host can read its identity and write its complete configuration, without the setup portal (protocol in `docs/specs/serial-provisioning.md`, host tool `tools/provision_serial.py`). Prepares programming a node from the SENNSE platform in the browser.
 
 ## 0.1.1 (2026-12-10)
