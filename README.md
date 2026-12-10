@@ -15,7 +15,7 @@ The SENNSE node is a battery-capable environmental monitoring node built on an E
 
 This README covers building, flashing, configuring and operating the firmware. For the firmware's internals (architecture, driver APIs, data formats, configuration details and known limitations), see [TECHNICAL_REFERENCE.md](TECHNICAL_REFERENCE.md). For the reproducible build environment, see [docs/build/](docs/build/BUILD.md).
 
-> **Validation status.** The operating procedures in this README describe the behavior implemented in the source code. Release 0.0.18 runs on the installed nodes. The source code in `main` is 0.1.0 (telemetry record version 2), which is in test and not yet released: it was run on one node, and its delivery to ThingsBoard through a LoRaWAN network server has not been checked yet. Functions not yet tested on a board are marked in [CHANGELOG.md](CHANGELOG.md). The build verification in [docs/build/BUILD-VERIFICATION.md](docs/build/BUILD-VERIFICATION.md) is complete for release 0.0.2; 0.1.0 has a reduced build check, described there.
+> **Validation status.** The operating procedures in this README describe the behavior implemented in the source code. Release 0.1.1 (telemetry record version 2) runs on the four installed nodes, updated by OTA on 9 December 2026; its delivery to ThingsBoard through a LoRaWAN network server has not been checked yet. Functions not yet tested on a board are marked in [CHANGELOG.md](CHANGELOG.md). The build verification in [docs/build/BUILD-VERIFICATION.md](docs/build/BUILD-VERIFICATION.md) is complete for releases 0.0.2 (Windows) and 0.1.1 (macOS).
 
 ## Features
 
@@ -52,7 +52,7 @@ This README covers building, flashing, configuring and operating the firmware. F
 
 ## Prerequisites
 
-- A computer running Windows or macOS. The full build verification was done on Windows (0.0.2); 0.1.0 was built on macOS with a reduced check ([BUILD-VERIFICATION.md](docs/build/BUILD-VERIFICATION.md)). Linux has not been validated.
+- A computer running Windows or macOS. The full build verification was done on Windows (0.0.2) and on macOS (0.1.1) ([BUILD-VERIFICATION.md](docs/build/BUILD-VERIFICATION.md)). Linux has not been validated.
 - [Visual Studio Code](https://code.visualstudio.com/) with the **PlatformIO IDE** extension, or the PlatformIO Core command line as described in [docs/build/BUILD.md](docs/build/BUILD.md).
 - Git on `PATH`: three dependencies are fetched from Git repositories.
 - Internet access for the first build, which downloads the frozen toolchain, framework and libraries.
@@ -96,7 +96,7 @@ To reproduce the exact verified environment (Python 3.11.7, PlatformIO Core 6.2.
 pio run -e esp32_wroom
 ```
 
-The output is in `.pio/build/esp32_wroom/`. The 0.1.0 image is 1,356,272 bytes (69.0 % of a 1920 KB OTA slot).
+The output is in `.pio/build/esp32_wroom/`. The 0.1.1 image is about 1.36 MB (69 % of a 1920 KB OTA slot); its exact size depends on the build directory (see BUILD-VERIFICATION.md).
 
 ## Flashing the firmware
 

@@ -6,11 +6,13 @@ Source history in git: the initial commit is 0.0.2 with WPA2-Enterprise support.
 
 Builds that were never releases: `0.0.9-wrap` (clock test), `phase-0.0.14` and `phase-0.0.15` (phase timing measurements), `m-0.0.18` (one-off migration of the four installed nodes to the production server; not kept, because it contained device tokens).
 
-## 0.1.1 (in test, not released)
+## 0.1.1 (2026-12-10)
+
+Includes every change of 0.1.0 below. Deployed by OTA on the four installed nodes on 2026-12-09. Decoder `tools/lorawan/sennse_codec.js` 2.0.0 must be installed on the LoRaWAN network server before the first node sends payload version 2.
 
 - Wi-Fi: without a cached access point the node scans every channel and joins the strongest access point of the network, instead of the first one found in channel order. With several access points of the same network a node could join a distant one (-78 dBm instead of -63 dBm) and fail to transmit for long periods (about 50 minutes on one node).
 
-## 0.1.0 (in test on one node, not released)
+## 0.1.0 (not released; ran on one node, superseded by 0.1.1)
 
 Telemetry record version 2 (specification `docs/specs/telemetry-record-v2.md` in SENNSE_2.0). Every existing key keeps its meaning and unit.
 

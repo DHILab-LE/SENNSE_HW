@@ -20,13 +20,13 @@ PlatformIO resolves dependencies only from `platformio.ini`, and pip installs on
 
 | Item | Reference |
 |---|---|
-| Operating system | Windows, AMD64 (**the only verified host platform**) |
+| Operating system | Windows, AMD64 (0.0.2); macOS arm64 also verified for 0.1.1 |
 | Python | 3.11.7, exactly |
 | PlatformIO Core | 6.2.0, installed from `requirements-build.txt` |
 | Git | Must be on `PATH`: three dependencies are fetched from Git repositories. Git for Windows 2.52.0 was used. |
 | Network | Required. Packages are downloaded from the PlatformIO registry, GitHub and PyPI. |
 
-Linux and macOS have not been validated. The same `platformio.ini` may work there, but package availability and build results must be verified separately. The PowerShell commands below are Windows-specific.
+macOS arm64 was verified for 0.1.1 with the same steps (a `venv` from Python 3.11.7, the same environment variables and `pio` commands; see [BUILD-VERIFICATION.md](BUILD-VERIFICATION.md)). Linux has not been validated. The PowerShell commands below are Windows-specific.
 
 ### Short paths are required on Windows
 

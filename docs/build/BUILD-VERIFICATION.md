@@ -1,36 +1,53 @@
 # SENNSE build verification
 
-This document summarizes how the SENNSE firmware builds were verified and what the verification does not cover. The full verification was done for 0.0.2, before distribution; 0.1.0 was checked with a reduced procedure (next section). The procedure for reproducing the environment is in [BUILD.md](BUILD.md); the detailed records are in [dependency-manifest.json](dependency-manifest.json).
+This document summarizes how the SENNSE firmware builds were verified and what the verification does not cover. The full verification was done for 0.0.2 on Windows and repeated for 0.1.1 on macOS (next section), with the package comparison described there. The procedure for reproducing the environment is in [BUILD.md](BUILD.md); the detailed records are in [dependency-manifest.json](dependency-manifest.json).
 
-## 0.1.0 build check (6 December 2026)
+## 0.1.1 verification (10 December 2026)
 
 | Item | Value |
 |---|---|
-| Firmware | SENNSE 0.1.0 (record v2, merged into `main`, not released) |
+| Firmware | SENNSE 0.1.1 (commit `a736f9c`) |
 | PlatformIO environment | `esp32_wroom` |
 | Host | macOS arm64 (Darwin 24.6.0), Python 3.11.7, PlatformIO Core 6.2.0 |
 
-What was done:
+What was verified:
 
-1. **Build from the repository.** `pio run -e esp32_wroom` after `-t clean`. The platform and tool packages were those already installed in the PlatformIO core, at the versions frozen in `platformio.ini`, the same listed in the 0.0.2 package table below; they were **not** downloaded again into an empty core and **not** compared with independent archives.
-2. **Committed files only.** A second build from a `git archive` copy of `main`, with libraries freshly downloaded into the copy, gave the same RAM and flash usage, the same dependency graph and no warnings. Its `firmware.bin` differs, as expected (next sections).
-3. **Compiler warnings.** None.
-4. **Firmware identity.** `SENNSE`, `0.1.0`.
-5. **Linked archive members.** Taken from the linker map. Compared with 0.0.2: the ESP32Ping library is no longer linked (the code stopped using it; it is still in the dependency graph), and some C and C++ runtime members were added.
-6. **SPIFFS image.** Generated with `buildfs`; `data/config.json` is the committed template. The image is 131,072 bytes because the SPIFFS partition is 128 KB since 0.0.3 (`partitions_sennse.csv`).
+1. **Clean build.** A new Python 3.11.7 virtual environment, with the packages of `requirements-build.txt`, and a new, empty PlatformIO core directory, following [BUILD.md](BUILD.md) with the macOS equivalents of its commands. Every platform package, tool and library was freshly downloaded; no earlier build output, object cache or package cache was used.
+2. **Committed files only.** The project was a `git archive` copy of the release commit, without the developer's internal directories.
+3. **Dependency selection.** `pio pkg list` and the dependency graph of the build match the frozen versions in [BUILD.md](BUILD.md), including the three Git commits. The linker map lists the same 903 archive members as 0.1.0.
+4. **Package integrity.** The PlatformIO registry does not serve its package archives outside the PlatformIO client, so the archives could not be downloaded independently as for 0.0.2. Instead every file of the six platform and tool packages was compared with a copy installed independently, weeks earlier, in another PlatformIO core on the same host:
+
+   | Package | Version | Files compared | Result |
+   |---|---|---:|---|
+   | espressif32 | 7.1.3 | 474 | identical |
+   | framework-arduinoespressif32 | 4.20017.260907+sha.dcc1105b | 10,058 | identical |
+   | toolchain-xtensa-esp32 (darwin_arm64) | 8.4.0+2021r2-patch5 | 1,865 | identical |
+   | tool-esptoolpy | 2.41100.260830 | 199 | identical (see below) |
+   | tool-mkspiffs | 2.230.0 | 4 | identical |
+   | tool-scons | 4.41101.0 | 221 | identical |
+
+   tool-esptoolpy also contains `_contrib`, the host Python packages that its post-install step adds. The new core has exactly the versions of `requirements-esptool-constraints.txt`; the older copy, installed without the constraints, had bitarray 3.12.4 and pycparser 3.12. These are host tools and are not compiled into the firmware.
+5. **Python environment.** The installed packages match `requirements-build.txt`. On macOS pip also installs chardet 5.2.0, a PlatformIO Core dependency on hosts other than Windows; it is recorded in the manifest.
+6. **Compiler warnings.** None.
+7. **Reproducibility.** After `-t clean`, a second build in the same directory produced a bit-for-bit identical `firmware.bin`.
+8. **SPIFFS image.** Generated with `buildfs`; identical to the 0.1.0 image (SHA-256 in the manifest).
 
 | Output | Result |
 |---|---|
 | RAM (static) | 65,848 bytes |
-| Flash (application) | 1,348,429 bytes |
-| `firmware.bin` size | 1,356,272 bytes |
+| Flash (application) | 1,350,481 bytes |
+| `firmware.bin` size | 1,358,320 bytes |
 | `spiffs.bin` size | 131,072 bytes |
 
-Hashes and the source file list are in `dependency-manifest.json`, which now describes this build; `platformio.ini` and `partitions_sennse.csv` are listed among the source inputs. The firmware was also flashed on one node and run for several cycles, outside this build check (see CHANGELOG.md).
+**Image size and directory.** The firmware embeds the absolute paths of 22 framework source files, used in assertion messages. A build from another PlatformIO core or project directory therefore differs in those bytes and in size. The 0.1.1 image distributed by OTA was built from the same commit in a shorter directory: 1,356,320 bytes, SHA-256 `0658f46f340b8c64ade9d0f3888feecc774663f8e7bbca934262195007edf0de`; its package-path strings are 2,002 bytes shorter, which accounts for the whole size difference.
+
+**Not covered.** Windows was not repeated for 0.1.1. License compliance (in particular the Bosch BSEC2 terms) is still open, as for 0.0.2. Hardware behavior is not part of the build verification; the release was run on four nodes (see CHANGELOG.md).
+
+0.1.0 (6 December 2026, not released) had a reduced check: a build with the packages already installed and a second build from a `git archive` copy, without the empty core and the package comparison.
 
 ## 0.0.2 verification (November 2026)
 
-The rest of this document records the 0.0.2 verification. Its reference results were replaced in the manifest by those of 0.1.0.
+The rest of this document records the 0.0.2 verification. Its reference results were replaced in the manifest by those of 0.1.1.
 
 ## Scope
 
@@ -88,7 +105,7 @@ A build made in another directory or on another computer should therefore be com
 
 ## Not covered
 
-- **Other host platforms.** The full verification was done only on Windows AMD64. 0.1.0 was built on macOS arm64 with the reduced check above. Linux was not validated.
+- **Other host platforms.** The full verification was done on Windows AMD64 (0.0.2) and on macOS arm64 (0.1.1). Linux was not validated.
 - **Offline builds.** Building requires network access to the PlatformIO registry, GitHub and PyPI. The availability of these sources in the future cannot be guaranteed by this verification.
 - **Hardware.** The verification is limited to building. No board was flashed as part of it, and it does not include any runtime, sensor, radio, network or OTA testing.
 - **License compliance.** License texts and evidence were collected, but compliance of the distribution has not been verified. The applicable Bosch BSEC2 terms, the complete collection of SDK notices, and the obligations arising from LGPL and EPL components remain open.

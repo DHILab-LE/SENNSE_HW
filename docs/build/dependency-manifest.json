@@ -4,7 +4,7 @@
   "resolver_notice": "Documentary file. PlatformIO resolves dependencies from platformio.ini; pip installs from requirements-build.txt with requirements-esptool-constraints.txt as constraints. This file is not read by any tool.",
   "firmware": {
     "title": "SENNSE",
-    "version": "0.1.0",
+    "version": "0.1.1",
     "platformio_environment": "esp32_wroom"
   },
   "reference_environment": {
@@ -14,16 +14,17 @@
     "arduino_core": "2.0.17",
     "esp_idf": "4.4.7",
     "esp_idf_embedded_version": "v4.4.7-dirty",
-    "scons": "4.11.1"
+    "scons": "4.11.1",
+    "pip_note": "On macOS pip also installs chardet 5.2.0, a PlatformIO Core dependency on hosts other than Windows; it is not in requirements-build.txt, which was recorded on Windows."
   },
   "verification_status": {
-    "clean_build_verified_on_reference_host": false,
+    "clean_build_verified_on_reference_host": true,
     "build_verified_without_internal_directories": true,
     "other_host_platforms_verified": false,
-    "bit_for_bit_reproducibility_verified": false,
+    "bit_for_bit_reproducibility_verified": true,
     "license_compliance_verified": false,
     "hardware_runtime_validation": "Not part of the build verification",
-    "note": "0.1.0 (6 December 2026): built on macOS with the platform and tool packages already installed in the PlatformIO core, not from an empty core, and without the package integrity comparison done for 0.0.2. A second build from a copy of the committed files only (git archive), with freshly downloaded libraries, gave the same RAM and flash usage, dependency graph and no warnings. See BUILD-VERIFICATION.md."
+    "note": "0.1.1 (10 December 2026): built from a git archive copy of the release commit in a new Python 3.11.7 virtual environment and a new, empty PlatformIO core directory, with every package freshly downloaded. The platform and tool packages were compared file by file with a copy installed independently weeks earlier on the same host (the registry does not serve its archives outside the PlatformIO client). A second build in the same directory produced an identical firmware.bin; bit-for-bit identity holds for the same directory and host only. Windows was not repeated for 0.1.1. See BUILD-VERIFICATION.md."
   },
   "platform_packages": [
     {
@@ -373,6 +374,13 @@
       "version": "2026.7.22",
       "origin": "PyPI",
       "license_metadata": "MPL-2.0"
+    },
+    {
+      "name": "chardet",
+      "version": "5.2.0",
+      "origin": "PyPI",
+      "license_metadata": "LGPL-2.1-or-later",
+      "note": "Installed by pip on macOS and Linux only (PlatformIO Core dependency); not in requirements-build.txt."
     },
     {
       "name": "charset-normalizer",
@@ -736,17 +744,17 @@
     "environment": "esp32_wroom",
     "status": "SUCCESS",
     "ram_bytes": 65848,
-    "flash_bytes": 1348429,
+    "flash_bytes": 1350481,
     "firmware_identity": {
       "title": "SENNSE",
-      "version": "0.1.0"
+      "version": "0.1.1"
     },
     "compiler_warnings": [],
     "firmware_bin": {
-      "size": 1356272,
-      "sha256": "921f3dafdcc05e2a3ae17c6123d38aa7bb62553cedc4974cfa7f8ce9db369035"
+      "size": 1358320,
+      "sha256": "054084cb38af3b8fcbc4451c51c274dcb325d971fe374f9b4fc5c0df8d7e6bd7"
     },
-    "hash_note": "Hashes identify the reference build only. Builds from another directory or host can differ in non-functional bytes; bit-for-bit identity is not expected.",
+    "hash_note": "Hashes identify the reference build only. The firmware embeds the absolute paths of 22 framework source files (assertion messages), so a build from another PlatformIO core or project directory differs in those bytes and in size: the 0.1.1 image distributed by OTA, built from the same commit in a shorter directory, is 1,356,320 bytes, SHA-256 0658f46f340b8c64ade9d0f3888feecc774663f8e7bbca934262195007edf0de; its package-path strings are 2,002 bytes shorter. Two builds in the same directory are bit-for-bit identical.",
     "dependency_graph": [
       "|-- ArduinoJson @ 6.21.6",
       "|-- ArduinoHttpClient @ 0.6.2",
@@ -1709,14 +1717,14 @@
     "src/core/board_power.cpp": "5cd2f5df70d0a74bf55d5abb4a6b590e3d4ab6ee5e45739efc912a7a1863febb",
     "src/core/board_support.cpp": "2ad5a5a923d6ad4171f33016c7d9f12c5a255448a4a7fbb8717428a1d7486fa9",
     "src/core/bq25186_driver.cpp": "0841ca52779e9e8a0bd101b6625803f918b4e2d3fbc674deb1b95a6b2e4ca596",
-    "src/core/config.cpp": "6fdafd4c32d51d7a6d97999dcb535a0a42cd3b64290de75bfd8b25fc120ef193",
+    "src/core/config.cpp": "be363610701694be4eb751e77c634014a7d83da0ec2fc2a9adc5f2b40239764d",
     "src/core/data_buffer.cpp": "9db9f5e8d78fbb0efde883c024c0bb62b54b13b375d2a9570b84357a2ae1a0db",
     "src/core/data_buffer_record.h": "cae39d90077092186e90e85c7c2f336e5060fbc48146153f7331c1f3f20dd08b",
     "src/core/external_opt3004_access.cpp": "f935f7fb20d47733f3da67d8284dda704152473e5ac3218875d0d81061d95cf7",
     "src/core/led_controller.cpp": "fb29708d4e77a67229610833d46449c4028cff899271d39cd0effac373a4578f",
     "src/core/lora.cpp": "25911668d6b2d95f141ba555b0998f310e18bff173ab911dae7b5c1c8af8c77a",
     "src/core/max17048_driver.cpp": "50bbe18d9215756a51a781eaf82bd50ea90d69b86172b806d8208c86c2f6441d",
-    "src/core/network.cpp": "f69f413b58fbd08dd921d33b80ea791a52b004702d553e1fc5f7fba0220036b4",
+    "src/core/network.cpp": "f7f6dc693c09e0327a892d16fc33d6cba370f80233e148d9a7159cb4aa86e580",
     "src/core/provenance.cpp": "424456c960571bf46b48e39c0b33f6d2d665838160ae74718c9e61a37e2ed463",
     "src/core/onboarding.cpp": "d3144bce7fa9d7c7111c64284f6059c75744b941b2c31bc6aa3e07a8d37ffb29",
     "src/core/portal_assets.h": "68d998cefe8546f0f82f4ea463a2380e7a95ff62eeb98e65a23fdd1f2af96f6d",
