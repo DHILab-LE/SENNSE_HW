@@ -23,6 +23,9 @@
 #include "thingsboard_client.h"
 #include "transmission.h"
 #include "user_button.h"
+#if defined(SENNSE_BOARD_GEN25)
+#include "../gen2/display_st7735.h"
+#endif
 
 namespace Application
 {
@@ -88,8 +91,10 @@ bool initializeBoard()
         return false;
 
     // The Ethernet PHY is powered only during a transmission attempt.
+#if !defined(SENNSE_BOARD_GEN2)
     pinMode(PIN_EN_LAN, OUTPUT);
     digitalWrite(PIN_EN_LAN, LOW);
+#endif
     return true;
 }
 
@@ -137,6 +142,9 @@ void runOnboarding(void (*service)())
 {
     SENNSE_DEBUG_PRINTLN("[ONBOARDING] Starting configuration access point");
     startOnboarding();
+#if defined(SENNSE_BOARD_GEN25)
+    Display::showSetup(nodeIdentifier());
+#endif
 
     // The onboarding web server restarts the device once a configuration is saved.
     while (onboardingIsActive())
@@ -164,9 +172,13 @@ void runOnboarding(void (*service)())
 void startServices()
 {
     PHASE_SCOPE(ServicesInit);
+#if defined(SENNSE_BOARD_GEN2)
+    Serial.println("[NETWORK] Wi-Fi only");
+#else
     Serial.printf("[NETWORK] Priority: Ethernet -> %s -> %s\n",
                   deviceConfig.connectionPriority ? "Wi-Fi" : "LoRa",
                   deviceConfig.connectionPriority ? "LoRa" : "Wi-Fi");
+#endif
 
     // After power-on, reset, setup or OTA (not a deep-sleep wake-up) the first
     // cycle transmits right away, so a newly installed node shows its data
@@ -224,6 +236,9 @@ void processSample(const Data &sample)
 {
     Data record = sample;
     printToSerial(record);
+#if defined(SENNSE_BOARD_GEN25)
+    Display::showSample(record);
+#endif
 
     // Every acquisition is kept on the microSD card, transmitted or not.
     SdLog::logRecord(record);
@@ -248,15 +263,26 @@ void processSample(const Data &sample)
     {
         Serial.printf("[BUFFER] Pending samples: %u; transmission not due\n",
                       static_cast<unsigned int>(getBufferCount()));
+#if defined(SENNSE_BOARD_GEN25)
+        Display::showTransmission(false, false, getBufferCount());
+#endif
         return;
     }
 
+#if defined(SENNSE_BOARD_GEN2)
+    Serial.println("[NETWORK] Transmission interval reached");
+#else
     Serial.println("[NETWORK] Transmission interval reached; trying Ethernet first");
-    if (!Transmission::sendWithFallback(record, sampleBuffered, true))
+#endif
+    const bool delivered = Transmission::sendWithFallback(record, sampleBuffered, true);
+    if (!delivered)
     {
         Serial.println("[NETWORK] All transmission methods failed; buffered samples remain pending");
         printBufferStatus();
     }
+#if defined(SENNSE_BOARD_GEN25)
+    Display::showTransmission(true, delivered, getBufferCount());
+#endif
     cycleTick = 0;
 }
 
@@ -273,8 +299,10 @@ void enterDeepSleep()
 
     if (tb && tb->connected())
         tb->disconnect();
+#if !defined(SENNSE_BOARD_GEN2)
     pinMode(PIN_EN_LAN, OUTPUT);
     digitalWrite(PIN_EN_LAN, LOW);
+#endif
 
     if (sdIsMounted())
         sdDeinit();

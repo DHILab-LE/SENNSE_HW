@@ -268,7 +268,13 @@ const DeviceConfig DEFAULT_CONFIG = {
     false, // externalSensorsEnabled
 
     // Firmware defaults
+#if defined(SENNSE_BOARD_GEN25)
+    "SENNSE-GEN25", // firmwareTitle: OTA packages are per board generation.
+#elif defined(SENNSE_BOARD_GEN2)
+    "SENNSE-GEN2", // firmwareTitle: OTA packages are per board generation.
+#else
     "SENNSE", // firmwareTitle
+#endif
     "0.1.2", // firmwareVersion
     12,      // firmwareFailureRetries
     4096,    // firmwarePacketSize
@@ -865,12 +871,12 @@ bool removeWifiCaCert()
 
 const char *nodeIdentifier()
 {
-    static char id[12] = "";
+    static char id[NODE_ID_CAPACITY] = "";
     if (id[0] == '\0')
     {
         uint8_t mac[6] = {};
         esp_read_mac(mac, ESP_MAC_WIFI_STA);
-        snprintf(id, sizeof(id), "SENNSE-%02X%02X", mac[4], mac[5]);
+        snprintf(id, sizeof(id), SENNSE_NODE_ID_PREFIX "%02X%02X", mac[4], mac[5]);
     }
     return id;
 }

@@ -11,6 +11,7 @@
 #include <esp_sleep.h>
 #include <esp_sntp.h>
 
+#if !defined(SENNSE_BOARD_GEN2)
 #undef ETH_PHY_ADDR
 #define ETH_PHY_ADDR 0
 #define ETH_PHY_TYPE ETH_PHY_LAN8720
@@ -18,6 +19,7 @@
 #define ETH_PHY_MDC PIN_ETH_MDC
 #define ETH_PHY_MDIO PIN_ETH_MDIO
 #define ETH_CLK_MODE ETH_CLOCK_GPIO17_OUT
+#endif // !SENNSE_BOARD_GEN2
 #include <ETH.h>
 
 const char *ntpServer = "pool.ntp.org";
@@ -26,7 +28,11 @@ const int daylightOffset_sec = 3600;
 
 bool eth_connected = false;
 bool eth_bringup_init_ok = false;
+#if defined(SENNSE_BOARD_GEN2)
+ConnectionType current_connection = WIFI; // Second-generation board: Wi-Fi only.
+#else
 ConnectionType current_connection = ETHERNET;
+#endif
 
 namespace
 {
@@ -445,6 +451,14 @@ void WiFiEvent(WiFiEvent_t event)
 
 void setupNetworkConnection()
 {
+#if defined(SENNSE_BOARD_GEN2)
+    if (!eventHandlerRegistered)
+    {
+        WiFi.onEvent(WiFiEvent);
+        eventHandlerRegistered = true;
+    }
+    eth_bringup_init_ok = false; // No Ethernet on the second-generation board.
+#else
     pinMode(PIN_EN_LAN, OUTPUT);
     digitalWrite(PIN_EN_LAN, HIGH);
     Serial.println("[ETH] EN_LAN HIGH");
@@ -458,6 +472,7 @@ void setupNetworkConnection()
     Serial.println("[ETH] ETH.begin");
     eth_bringup_init_ok = ETH.begin(ETH_PHY_ADDR, ETH_PHY_POWER, ETH_PHY_MDC, ETH_PHY_MDIO, ETH_PHY_TYPE, ETH_CLK_MODE);
     Serial.printf("[ETH] ETH.begin: %s\n", eth_bringup_init_ok ? "OK" : "FAILED");
+#endif
 }
 
 static bool ethLinkSeen = false;
@@ -508,8 +523,10 @@ void stopEthernetAfterTransmission()
     if (tb && tb->connected())
         tb->disconnect();
     eth_connected = false;
+#if !defined(SENNSE_BOARD_GEN2)
     pinMode(PIN_EN_LAN, OUTPUT);
     digitalWrite(PIN_EN_LAN, LOW);
+#endif
 }
 
 

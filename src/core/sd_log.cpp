@@ -257,7 +257,9 @@ bool logRecord(Data &data)
     cardMissingThisCycle = !mounted;
     if (!mounted)
     {
+#if !defined(SENNSE_BOARD_GEN2) // No microSD slot on the second-generation boards.
         Serial.println("[SD] Card unavailable; record not logged");
+#endif
         return false;
     }
 

@@ -146,6 +146,12 @@ uint8_t ethernetSkipSessions()
 
 bool tryEthernet(const Data &sample, bool sampleBuffered, bool currentSampleValid)
 {
+#if defined(SENNSE_BOARD_GEN2)
+    (void)sample;
+    (void)sampleBuffered;
+    (void)currentSampleValid;
+    return false; // No Ethernet on the second-generation board.
+#endif
     if (!deepSleepWake() || ethernetSkipsLeft > ETHERNET_SKIP_SESSIONS_MAX)
         ethernetSkipsLeft = 0U;
     if (ethernetSkipsLeft > 0U && hasOtherTransport())
@@ -221,6 +227,12 @@ bool tryWiFi(const Data &sample, bool sampleBuffered, bool currentSampleValid)
  */
 bool tryLoRa(const Data &sample, bool sampleBuffered, bool currentSampleValid)
 {
+#if defined(SENNSE_BOARD_GEN2)
+    (void)sample;
+    (void)sampleBuffered;
+    (void)currentSampleValid;
+    return false; // No LoRa radio on the second-generation board.
+#endif
     if (!deviceConfig.loraEnabled)
         return false;
 

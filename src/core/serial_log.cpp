@@ -42,6 +42,10 @@ void printToSerial(const Data &data)
         Serial.println("[SENSORS] No configured sensor channels");
     }
 
+#if defined(SENNSE_BOARD_GEN2)
+    Serial.println("[POWER] Mains powered (no battery)");
+    return;
+#endif
     if (!data.fuelGaugeValid)
     {
         Serial.print("[POWER] Battery gauge: measurement unavailable");
@@ -66,6 +70,5 @@ void printToSerial(const Data &data)
                       static_cast<unsigned>(data.chargerState),
                       data.chargerFault ? "ACTIVE" : "NONE");
     else
-        Serial.println(data.fuelGaugeValid ? " | Charger: measurement unavailable"
-                                           : "[POWER] Battery gauge: measurement unavailable | Charger: measurement unavailable");
+        Serial.println(" | Charger: measurement unavailable");
 }

@@ -47,6 +47,7 @@ uint32_t configCrc32()
     return crc32Ieee(reinterpret_cast<const uint8_t *>(text), length);
 }
 
+#if !defined(SENNSE_BOARD_GEN2) // The second-generation board defines it in gen2/sensors_gen2.cpp.
 size_t sensorModulesJson(char *output, size_t capacity)
 {
     if (output == nullptr || capacity == 0U)
@@ -81,4 +82,5 @@ size_t sensorModulesJson(char *output, size_t capacity)
         return 0U;
     return serializeJson(document, output, capacity);
 }
+#endif // !SENNSE_BOARD_GEN2
 } // namespace Provenance
